@@ -18,3 +18,15 @@ A [Herdr](https://herdr.dev) side panel that lists Docker containers live, group
 This copies `main.js` and `mod.json` to `~/.config/herdr-app/mods/containers` and runs `herdr-app check`. Re-run it after every edit: Herdr hot-reloads the copy, but it doesn't watch a symlinked folder.
 
 Herdr docks it on the right the first time it sees the folder. It's also in the command palette as **Docker containers**.
+
+## Contributing
+
+Commits follow [Conventional Commits](https://www.conventionalcommits.org/): `<type>(<scope>)!: <description>`, with types `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`.
+
+Enable the local check once per clone:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+CI runs the same check (`scripts/check-commit-msg.sh`) on every push, and on PR titles.
