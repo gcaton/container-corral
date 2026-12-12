@@ -25,9 +25,11 @@ A [Herdr](https://herdr.dev) mod: a right-docked side panel listing Docker conta
 
 - Data: polls `docker ps -a --no-trunc --format '{{json .}}'` every 4 s (skipped while the Herdr window is hidden) and parses one JSON object per line. Compose grouping comes from the `com.docker.compose.project`/`.service` labels; containers without a project go into a sentinel `NO_PROJECT` group sorted last and shown as "standalone".
 - `this.loading` guards against overlapping refreshes: a timer poll skips while one is in flight; `refresh(cx, true)` (actions, refresh button) sets `this.again` to queue exactly one more run.
-- `docker stats --no-stream` runs on its own 10 s poll (keyed by container name); `docker context show` only at init and on manual refresh.
-- Exit notifications compare consecutive polls; our own stop/restart marks `expectedExit` so it isn't reported.
-- UI state (all/running toggle, collapsed groups) persists in `localStorage`.
+- `docker stats --no-stream` runs on its own 10 s poll (keyed by container name), `docker system df` every 60 s; `docker context show`/`inspect` (the remote host for port links) only at init and on manual refresh.
+- Exit, crash-loop and unhealthy notifications come from `docker events`, not from diffing polls. `exec` can't stream, so each poll reads the window `[eventsUntil - 30 s, now - 2 s)` (`--until` in the future would block); `seenEvents` drops the overlap. Our own stop/restart/compose up/down marks `expectedExit` so it isn't reported. Exits are batched (`EXIT_BATCH_MS`, at most `EXIT_MAX_WAIT_MS`).
+- `parseLabels` joins comma pieces without `=` back onto the previous value: compose's `config_files` is itself a comma list. `up`/`pull`/`down` pass those files, `working_dir` and `environment_file` back to compose and are only offered when `readTextFile` finds the files here.
+- Keyboard: the root tracks `this.focus` and handles `on_key_down`; no `cx.bind_keys` (app-wide). Don't use `setBadge`: Herdr itself owns the app badge.
+- UI state (`mode`: all/running/problems, collapsed groups) persists in `localStorage`.
 - Actions (`act`) shell out to `docker <verb> <id>`, track per-container `busy` state for the spinner, and report failures via `notify`.
 - Logs and shell open as new Herdr tabs via `run("tab.new", { argv })`; the shell runs `sh -c` that prefers bash if the image has it.
 - Uses whatever the current docker context is; no host/socket configuration.

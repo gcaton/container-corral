@@ -4,10 +4,11 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { exec, theme, run, notify, window, checking } from "herdr";
+import { exec, theme, run, notify, window, checking, readTextFile } from "herdr";
 
 const POLL_MS = 4000;
 const STATS_MS = 10000;
+const DF_MS = 60000;
 // An exit within this long of our own stop/restart is expected, not a crash.
 const EXPECTED_EXIT_MS = 30000;
 const EVENTS_OVERLAP_S = 30;
@@ -91,6 +92,37 @@ function exitCode(status) {
   return /Exited \((\d+)\)/.exec(status ?? "")?.[1] ?? null;
 }
 
+// What an exit code usually means; null when it says nothing useful.
+function exitHint(code, oom) {
+  switch (code) {
+    case "137": return oom ? "out of memory" : "killed";
+    case "139": return "segfault";
+    case "143": return "SIGTERM";
+    case "134": return "aborted";
+    case "130": return "interrupted";
+    case "127": return "command not found";
+    case "126": return "not executable";
+    default: return null;
+  }
+}
+
+function describeCode(code, oom) {
+  const hint = exitHint(code, oom);
+  return hint ? `${code}, ${hint}` : code;
+}
+
+// Needs a look: unhealthy, restarting, dead, or exited with an error.
+// 143 is what `docker stop` leaves behind, so it doesn't count.
+function isProblem(c) {
+  if (c.state === "restarting" || c.state === "dead") return true;
+  if (c.state === "running") return c.health === "unhealthy";
+  return c.state === "exited" && c.code != null && c.code !== "0" && c.code !== "143";
+}
+
+function splitList(text) {
+  return (text ?? "").split(",").filter(Boolean);
+}
+
 // Dot color: health overrides plain "running" when a healthcheck exists.
 function dotColor(c) {
   if (c.state === "running" && c.health === "unhealthy") return "blocked";
@@ -113,8 +145,15 @@ function parse(stdout) {
         status: c.Status,
         ports: parsePorts(c.Ports),
         health: parseHealth(c.Status),
+        code: exitCode(c.Status),
         project: labels["com.docker.compose.project"] ?? NO_PROJECT,
         service: labels["com.docker.compose.service"],
+        // Where compose ran from, so `up`/`pull`/`down` can find the files.
+        compose: labels["com.docker.compose.project.working_dir"] ? {
+          dir: labels["com.docker.compose.project.working_dir"],
+          files: splitList(labels["com.docker.compose.project.config_files"]),
+          envFiles: splitList(labels["com.docker.compose.project.environment_file"]),
+        } : null,
       };
     });
 }
@@ -135,12 +174,31 @@ function parseStats(stdout) {
   return stats;
 }
 
+// `docker system df` → { Images: { size, reclaimable }, "Local Volumes": …, "Build Cache": … }
+function parseDf(stdout) {
+  const df = {};
+  for (const line of stdout.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const r = JSON.parse(line);
+      df[r.Type] = { size: r.Size, reclaimable: r.Reclaimable, count: r.TotalCount };
+    } catch {
+      // skip
+    }
+  }
+  return df;
+}
+
 function loadJSON(key, fallback) {
   try {
     return JSON.parse(localStorage.getItem(key) ?? "null") ?? fallback;
   } catch {
     return fallback;
   }
+}
+
+function composeKey(project, info) {
+  return `${project}\n${info.files.join(",")}`;
 }
 
 function errText(r, e) {
@@ -159,7 +217,18 @@ export default class Containers extends View {
     this.again = false;
     this.statsLoading = false;
     this.statsLoaded = false;
-    this.showStopped = loadJSON("containers.showStopped", true);
+    // "all" | "running" | "problems"; older versions stored a showStopped flag.
+    this.mode = loadJSON("containers.mode", null) ?? (loadJSON("containers.showStopped", true) ? "all" : "running");
+    this.df = null;
+    this.dfLoading = false;
+    this.busyGlobal = {};
+    this.composeLocal = {};
+    this.moreOpen = null;
+    this.copied = null;
+    this.selected = null;
+    this.filterFocused = false;
+    this.oom = {};
+    this.focus = cx.focus_handle();
     this.collapsed = loadJSON("containers.collapsed", {});
     this.busy = {};
     this.busyProject = {};
@@ -179,8 +248,15 @@ export default class Containers extends View {
     this.hovered = null;
     this.hoveredGroup = null;
     this.query = "";
-    this.filter = InputState.new({ placeholder: "Filter by name, image or project" });
+    this.filter = InputState.new({ placeholder: "Filter by name, image or project  ( / )" });
     this.filter.on("change", (_e, cx) => { this.query = this.filter.value().trim().toLowerCase(); cx.notify(); });
+    this.filter.on("focus", (_e, cx) => { this.filterFocused = true; cx.notify(); });
+    this.filter.on("blur", (_e, cx) => { this.filterFocused = false; cx.notify(); });
+    this.filter.on("submit", (_e, cx) => {
+      this.focus.focus();
+      this.selected = null;
+      this.moveSelection(1, cx);
+    });
     if (checking()) return;
     cx.timer.every(POLL_MS, (cx) => {
       if (window()?.visible === false) return;
@@ -191,8 +267,13 @@ export default class Containers extends View {
       if (window()?.visible === false) return;
       this.refreshStats(cx);
     });
+    cx.timer.every(DF_MS, (cx) => {
+      if (window()?.visible === false) return;
+      this.refreshDf(cx);
+    });
     this.refresh(cx);
     this.refreshContext(cx);
+    this.refreshDf(cx);
   }
 
   // A poll skips if one is already in flight; `force` (after an action or the
@@ -209,6 +290,7 @@ export default class Containers extends View {
         if (r.code === 0) {
           this.containers = parse(r.stdout);
           this.error = null;
+          this.checkComposeFiles(cx);
           if (!this.statsLoaded) this.refreshStats(cx);
         } else {
           this.error = errText(r);
@@ -242,6 +324,52 @@ export default class Containers extends View {
       this.statsLoading = false;
       cx.notify();
     });
+  }
+
+  // `docker system df` can take seconds with a big build cache: once a minute.
+  refreshDf(cx) {
+    if (this.dfLoading) return;
+    this.dfLoading = true;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("docker", ["system", "df", "--format", "{{json .}}"], { timeout: 30000 });
+        if (r.code === 0) this.df = parseDf(r.stdout);
+      } catch {
+        // decoration, like stats
+      }
+      this.dfLoading = false;
+      cx.notify();
+    });
+  }
+
+  // The compose files are paths on the machine compose ran on. Offer up/pull/down
+  // only when they're readable here (not, say, on a remote context's host).
+  checkComposeFiles(cx) {
+    for (const [project, info] of this.composeProjects()) {
+      const key = composeKey(project, info);
+      if (key in this.composeLocal) continue;
+      this.composeLocal[key] = false;
+      cx.spawn(async (cx) => {
+        let ok = info.files.length > 0;
+        for (const f of info.files) {
+          try {
+            if ((await readTextFile(f)) == null) ok = false;
+          } catch {
+            ok = false;
+          }
+        }
+        this.composeLocal[key] = ok;
+        cx.notify();
+      });
+    }
+  }
+
+  composeProjects() {
+    const projects = new Map();
+    for (const c of this.containers) {
+      if (c.compose && c.project !== NO_PROJECT && !projects.has(c.project)) projects.set(c.project, c.compose);
+    }
+    return projects;
   }
 
   refreshContext(cx) {
@@ -318,7 +446,9 @@ export default class Containers extends View {
         service: a["com.docker.compose.service"],
       };
       const at = ev.timeNano ? ev.timeNano / 1e6 : Date.now();
-      if (action === "die") this.onDie({ ...c, code: a.exitCode ?? null }, at, cx);
+      if (action === "oom") this.oom[id] = true;
+      else if (action === "start") delete this.oom[id];
+      else if (action === "die") this.onDie({ ...c, code: a.exitCode ?? null, oom: Boolean(this.oom[id]) }, at, cx);
       else if (action.startsWith("health_status")) this.onHealth(c, action.split(":").pop().trim());
     }
   }
@@ -336,7 +466,7 @@ export default class Containers extends View {
       this.muted[c.id] = now + LOOP_MUTE_MS;
       notify({
         title: `${c.service ?? c.name} is crash looping`,
-        body: `Exited ${dies.length} times in a minute${c.code ? `, last with ${c.code}` : ""}. Muted for 5 minutes.`,
+        body: `Exited ${dies.length} times in a minute${c.code ? `, last with ${describeCode(c.code, c.oom)}` : ""}. Muted for 5 minutes.`,
         level: "error",
         action: { name: "tab.new", args: this.logsTab(c) },
       });
@@ -379,7 +509,7 @@ export default class Containers extends View {
     if (exits.length === 1) {
       const c = exits[0];
       notify({
-        title: `${c.service ?? c.name} exited${c.code ? ` (${c.code})` : ""}`,
+        title: `${c.service ?? c.name} exited${c.code ? ` (${describeCode(c.code, c.oom)})` : ""}`,
         body: c.project === NO_PROJECT ? c.image : `${c.project} · ${c.image}`,
         level,
         action: exists.has(c.id) ? { name: "tab.new", args: this.logsTab(c) } : undefined,
@@ -415,7 +545,8 @@ export default class Containers extends View {
   }
 
   // Runs a docker command, marking `busyMap[key]` for the spinner meanwhile.
-  runDocker(busyMap, key, verb, args, what, cx) {
+  // `done(r)` runs after a success.
+  runDocker(busyMap, key, verb, args, what, cx, done = null) {
     if (busyMap[key]) return;
     busyMap[key] = verb;
     cx.notify();
@@ -423,12 +554,14 @@ export default class Containers extends View {
       let r = null;
       let err = null;
       try {
-        r = await exec("docker", args, { timeout: 300000 });
+        r = await exec("docker", args, { timeout: 900000 });
       } catch (e) {
         err = e;
       }
       if (err || r.code !== 0) {
         notify({ title: `${verb} ${what} failed`, body: errText(r, err), level: "error" });
+      } else {
+        done?.(r, cx);
       }
       delete busyMap[key];
       this.refresh(cx, true);
@@ -448,6 +581,27 @@ export default class Containers extends View {
     this.runDocker(this.busyProject, project, verb, args, project, cx);
   }
 
+  // up/pull/down need the compose files, and their output is worth watching,
+  // so they run in a tab that stays open until Enter.
+  composeTab(project, info, verb) {
+    const args = verb === "up" ? ["up", "-d"] : [verb];
+    if (verb !== "pull") this.expectExit(this.containers.filter((c) => c.project === project));
+    const argv = ["docker", "compose", "-p", project, "--project-directory", info.dir,
+      ...info.files.flatMap((f) => ["-f", f]),
+      ...info.envFiles.flatMap((f) => ["--env-file", f]),
+      ...args];
+    const script = '"$@"; s=$?; echo; [ $s -eq 0 ] && echo "Done." || echo "Failed (exit $s)."; echo "Press Enter to close."; read _';
+    run("tab.new", { name: `compose ${verb}: ${project}`, folder: info.dir, argv: ["sh", "-c", script, "sh", ...argv] });
+  }
+
+  prune(cx) {
+    this.runDocker(this.busyGlobal, "prune", "prune", ["system", "prune", "-f"], "unused data", cx, (r, cx) => {
+      const freed = /Total reclaimed space:\s*(.+)/.exec(r.stdout)?.[1]?.trim();
+      notify({ title: "Pruned", body: freed ? `Reclaimed ${freed}` : undefined, level: "success" });
+      this.refreshDf(cx);
+    });
+  }
+
   // A destructive button asks once: the first click arms it, a second within
   // CONFIRM_MS runs it.
   confirmed(key, cx) {
@@ -464,6 +618,18 @@ export default class Containers extends View {
     });
     cx.notify();
     return false;
+  }
+
+  copy(c, full, cx) {
+    cx.write_to_clipboard(full ? c.id : c.name);
+    this.copied = c.id;
+    cx.timer.after(1500, (cx) => {
+      if (this.copied === c.id) {
+        this.copied = null;
+        cx.notify();
+      }
+    });
+    cx.notify();
   }
 
   logsTab(c) {
@@ -488,9 +654,9 @@ export default class Containers extends View {
     run("tab.new", { name: `inspect: ${c.name}`, argv: ["sh", "-c", 'docker inspect "$1" | ${PAGER:-less}', "sh", c.id] });
   }
 
-  setShowStopped(value, cx) {
-    this.showStopped = value;
-    localStorage.setItem("containers.showStopped", JSON.stringify(value));
+  setMode(mode, cx) {
+    this.mode = mode;
+    localStorage.setItem("containers.mode", JSON.stringify(mode));
     cx.notify();
   }
 
@@ -502,15 +668,16 @@ export default class Containers extends View {
   }
 
   matches(c) {
+    if (this.mode === "running" && c.state !== "running") return false;
+    if (this.mode === "problems" && !isProblem(c)) return false;
     if (!this.query) return true;
     const project = c.project === NO_PROJECT ? "" : c.project;
     return [c.name, c.service, c.image, project].some((s) => s && s.toLowerCase().includes(this.query));
   }
 
   groups() {
-    const list = this.containers.filter((c) => (this.showStopped || c.state === "running") && this.matches(c));
     const byProject = new Map();
-    for (const c of list) {
+    for (const c of this.containers.filter((c) => this.matches(c))) {
       if (!byProject.has(c.project)) byProject.set(c.project, []);
       byProject.get(c.project).push(c);
     }
@@ -522,11 +689,72 @@ export default class Containers extends View {
     }));
   }
 
+  // Rows in screen order, skipping collapsed groups: what the arrow keys walk.
+  visibleRows() {
+    return this.groups().flatMap((g) => (this.collapsed[g.name] && !this.query ? [] : g.items));
+  }
+
+  moveSelection(delta, cx) {
+    const rows = this.visibleRows();
+    if (rows.length === 0) return;
+    const i = rows.findIndex((c) => c.id === this.selected);
+    const next = i < 0 ? (delta > 0 ? 0 : rows.length - 1) : Math.max(0, Math.min(rows.length - 1, i + delta));
+    this.selected = rows[next].id;
+    cx.notify();
+  }
+
+  // Keys while the panel has focus. Nothing here is destructive: stop,
+  // restart and rm stay on the mouse.
+  onKey(e, cx) {
+    const m = e.modifiers;
+    if (m.control || m.alt || m.platform) return;
+    if (this.filterFocused) {
+      if (e.key === "escape") {
+        if (this.filter.value()) {
+          this.filter.set_value("");
+          this.query = "";
+        } else {
+          this.focus.focus();
+        }
+      } else if (e.key === "down") {
+        this.focus.focus();
+        this.selected = null;
+        this.moveSelection(1, cx);
+      } else {
+        return;
+      }
+      cx.stop_propagation();
+      cx.notify();
+      return;
+    }
+    const c = this.containers.find((x) => x.id === this.selected);
+    const key = e.key_char === "/" ? "/" : e.key;
+    switch (key) {
+      case "/": this.filter.focus(); break;
+      case "down": case "j": this.moveSelection(1, cx); break;
+      case "up": case "k": this.moveSelection(-1, cx); break;
+      case "enter": case "l": if (c) this.openLogs(c); break;
+      case "s": if (c?.state === "running") this.openShell(c); break;
+      case "i": if (c) this.openInspect(c); break;
+      case "y": if (c) this.copy(c, m.shift, cx); break;
+      case "escape":
+        this.selected = null;
+        if (this.query) {
+          this.filter.set_value("");
+          this.query = "";
+        }
+        break;
+      default: return;
+    }
+    cx.stop_propagation();
+    cx.notify();
+  }
+
   button(t, id, label, tip, onClick, color) {
     return div().id(id).flex_none().px(5).py(1).rounded(4).text_size(11).text_color(color ?? t.muted)
       .cursor_pointer().hover((s) => s.bg(t.hover).text_color(color ?? t.foreground))
       .tooltip(tip)
-      .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); })
+      .on_click((e, cx) => { cx.stop_propagation(); onClick(cx, e); })
       .child(label);
   }
 
@@ -541,6 +769,7 @@ export default class Containers extends View {
     const paused = c.state === "paused";
     const rmKey = `rm-${c.id}`;
     const armed = this.confirm === rmKey;
+    const copied = this.copied === c.id;
     return h_flex().flex_none().gap(2).items_center()
       .when(running, (el) => el
         .child(this.button(t, `stop-${c.id}`, "■", "Stop", (cx) => this.act(c, "stop", cx)))
@@ -551,26 +780,40 @@ export default class Containers extends View {
       .when(!running && !paused, (el) => el.child(this.button(t, rmKey, armed ? "rm?" : "rm",
         armed ? "Click again to remove" : "Remove this container",
         (cx) => { if (this.confirmed(rmKey, cx)) this.act(c, "rm", cx); }, armed ? t.blocked : null)))
-      .child(this.button(t, `logs-${c.id}`, "logs", "Follow logs in a new tab", () => this.openLogs(c)))
-      .when(running, (el) => el.child(this.button(t, `sh-${c.id}`, "sh", "Open a shell in a new tab", () => this.openShell(c))))
-      .child(this.button(t, `inspect-${c.id}`, "i", "Inspect in a new tab", () => this.openInspect(c)));
+      .child(this.button(t, `logs-${c.id}`, "logs", "Follow logs in a new tab (enter)", () => this.openLogs(c)))
+      .when(running, (el) => el.child(this.button(t, `sh-${c.id}`, "sh", "Open a shell in a new tab (s)", () => this.openShell(c))))
+      .child(this.button(t, `inspect-${c.id}`, "i", "Inspect in a new tab (i)", () => this.openInspect(c)))
+      .child(this.button(t, `copy-${c.id}`, copied ? "✓" : "⧉", "Copy name; shift-click copies the full ID (y)",
+        (cx, e) => this.copy(c, e.modifiers.shift, cx), copied ? t.done : null));
   }
 
-  row(t, c) {
+  statusLine(c) {
+    const hint = c.state === "exited" ? exitHint(c.code, this.oom[c.id]) : null;
+    return hint ? `${c.status} · ${hint}` : c.status;
+  }
+
+  row(t, c, focused) {
     const running = c.state === "running";
     const busy = this.busy[c.id];
-    const hovered = this.hovered === c.id;
+    const selected = focused && this.selected === c.id;
+    const hovered = this.hovered === c.id || selected;
     const label = c.service ?? c.name;
     const stats = running ? this.stats[c.name] : null;
+    const problem = isProblem(c);
 
     return v_flex().id(`row-${c.id}`).px(10).py(5).gap(1).rounded(6)
+      .when(selected, (el) => el.bg(t.hover))
       .hover((s) => s.bg(t.hover))
       .on_hover((h, cx) => {
         this.hovered = h ? c.id : (this.hovered === c.id ? null : this.hovered);
         if (!h && this.confirm === `rm-${c.id}`) this.confirm = null;
         cx.notify();
       })
-      .on_click(() => this.openLogs(c))
+      .on_click((_e, cx) => {
+        this.selected = c.id;
+        this.openLogs(c);
+        cx.notify();
+      })
       .child(h_flex().gap(8).items_center()
         .child(busy
           ? div().flex_none().w(8).text_size(10).text_color(t.working).frames(SPINNER, 90)
@@ -582,7 +825,8 @@ export default class Containers extends View {
         .when(!hovered && !busy && Boolean(stats), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(stats)))
         .when(Boolean(busy), (el) => el.child(div().flex_none().text_size(11).text_color(t.working).child(`${busy}…`))))
       .child(h_flex().pl(16).gap(8).text_size(11).text_color(t.dim)
-        .child(div().flex_1().min_w(0).truncate().tooltip(c.image).child(c.status))
+        .child(div().flex_1().min_w(0).truncate().tooltip(c.image)
+          .when(problem, (el) => el.text_color(t.blocked)).child(this.statusLine(c)))
         .when(c.ports.length > 0, (el) => el.child(h_flex().flex_none().gap(6).text_color(t.muted)
           .children(c.ports.map((p) => this.portLink(t, c, p))))));
   }
@@ -610,10 +854,11 @@ export default class Containers extends View {
       .on_click((_e, cx) => { cx.stop_propagation(); cx.open_url(url); });
   }
 
-  groupActions(t, g, up) {
+  groupActions(t, g, up, info) {
     const stopped = g.items.filter((c) => c.state === "exited" || c.state === "created" || c.state === "dead").length;
     const rmKey = `grm-${g.name}`;
     const armed = this.confirm === rmKey;
+    const open = this.moreOpen === g.name;
     return h_flex().flex_none().gap(2).items_center().font_normal()
       .when(up > 0, (el) => el.child(this.button(t, `gstop-${g.name}`, "■", "Stop project", (cx) => this.actProject(g.name, "stop", cx))))
       .when(up < g.items.length, (el) => el.child(this.button(t, `gstart-${g.name}`, "▶", "Start project", (cx) => this.actProject(g.name, "start", cx))))
@@ -621,17 +866,44 @@ export default class Containers extends View {
       .when(stopped > 0, (el) => el.child(this.button(t, rmKey, armed ? "rm?" : "rm",
         armed ? `Click again to remove ${stopped} stopped` : "Remove the project's stopped containers",
         (cx) => { if (this.confirmed(rmKey, cx)) this.actProject(g.name, "rm", cx); }, armed ? t.blocked : null)))
-      .child(this.button(t, `glogs-${g.name}`, "logs", "Follow project logs in a new tab", () => this.openProjectLogs(g.name)));
+      .child(this.button(t, `glogs-${g.name}`, "logs", "Follow project logs in a new tab", () => this.openProjectLogs(g.name)))
+      .when(Boolean(info), (el) => el.child(this.button(t, `gmore-${g.name}`, "⋯",
+        open ? "Hide compose actions" : "Compose actions: up, pull, down, folder",
+        (cx) => { this.moreOpen = open ? null : g.name; cx.notify(); }, open ? t.foreground : null)));
   }
 
-  group(t, g) {
+  // The ⋯ row under a project header: actions that need its compose files.
+  composeRow(t, g, info) {
+    const local = this.composeLocal[composeKey(g.name, info)];
+    const downKey = `gdown-${g.name}`;
+    const armed = this.confirm === downKey;
+    const done = (cx) => { this.moreOpen = null; cx.notify(); };
+    const files = info.files.join("\n");
+    if (!local) {
+      return div().px(26).pb(4).text_size(11).text_color(t.dim).tooltip(files || info.dir)
+        .child("Compose files aren't on this machine");
+    }
+    return h_flex().px(22).pb(4).gap(2).items_center()
+      .child(this.button(t, `gup-${g.name}`, "up", `docker compose up -d: create or update to match\n${files}`,
+        (cx) => { this.composeTab(g.name, info, "up"); done(cx); }))
+      .child(this.button(t, `gpull-${g.name}`, "pull", "docker compose pull: fetch newer images (then use up)",
+        (cx) => { this.composeTab(g.name, info, "pull"); done(cx); }))
+      .child(this.button(t, downKey, armed ? "down?" : "down",
+        armed ? "Click again: stop and remove the project's containers and networks" : "docker compose down",
+        (cx) => { if (this.confirmed(downKey, cx)) { this.composeTab(g.name, info, "down"); done(cx); } }, armed ? t.blocked : null))
+      .child(this.button(t, `gdir-${g.name}`, "folder", `Open a terminal in ${info.dir}`,
+        (cx) => { run("tab.new", { name: g.name, folder: info.dir }); done(cx); }));
+  }
+
+  group(t, g, focused) {
     // While filtering, show every match even in a collapsed group.
     const closed = this.collapsed[g.name] && !this.query;
     const up = g.items.filter((c) => c.state === "running").length;
     const compose = g.name !== NO_PROJECT;
+    const info = compose ? (g.items.find((c) => c.compose)?.compose ?? this.composeProjects().get(g.name)) : null;
     const title = compose ? g.name : "standalone";
     const busy = this.busyProject[g.name];
-    const showActions = compose && !busy && this.hoveredGroup === g.name;
+    const showActions = compose && !busy && (this.hoveredGroup === g.name || this.moreOpen === g.name);
     return v_flex().gap(1)
       .child(h_flex().id(`g-${g.name}`).px(8).py(4).gap(6).items_center().rounded(4).cursor_pointer()
         .text_size(11).font_semibold().text_color(t.muted).hover((s) => s.text_color(t.foreground))
@@ -643,13 +915,14 @@ export default class Containers extends View {
         .on_click((_e, cx) => this.toggleGroup(g.name, cx))
         .child(div().flex_none().w(10).child(closed ? "▸" : "▾"))
         .child(div().flex_1().min_w(0).truncate().child(title))
-        .when(showActions, (el) => el.child(this.groupActions(t, g, up)))
+        .when(showActions, (el) => el.child(this.groupActions(t, g, up, info)))
         .when(Boolean(busy), (el) => el.child(this.spinner(t, busy)))
         .when(!showActions && !busy, (el) => el.child(div().flex_none().text_color(t.dim).font_normal().child(`${up}/${g.items.length}`))))
-      .when(!closed, (el) => el.children(g.items.map((c) => this.row(t, c))));
+      .when(Boolean(info) && this.moreOpen === g.name, (el) => el.child(this.composeRow(t, g, info)))
+      .when(!closed, (el) => el.children(g.items.map((c) => this.row(t, c, focused))));
   }
 
-  body(t) {
+  body(t, focused) {
     if (this.error) {
       const denied = /permission denied/i.test(this.error);
       return v_flex().p(12).gap(6).text_size(12)
@@ -662,34 +935,68 @@ export default class Containers extends View {
     const groups = this.groups();
     if (groups.length === 0) {
       const why = this.query ? "No matching containers"
+        : this.mode === "problems" ? "Nothing needs attention"
         : this.containers.length ? "No running containers" : "No containers";
       return div().p(12).text_size(12).text_color(t.dim).child(why);
     }
-    return v_flex().gap(8).children(groups.map((g) => this.group(t, g)));
+    return v_flex().gap(8).children(groups.map((g) => this.group(t, g, focused)));
+  }
+
+  // Disk use and prune, under the list.
+  footer(t) {
+    const df = this.df;
+    if (!df || this.error) return null;
+    const parts = [["Images", "Images"], ["Volumes", "Local Volumes"], ["Cache", "Build Cache"]]
+      .filter(([, key]) => df[key])
+      .map(([label, key]) => `${label} ${df[key].size}`);
+    const tip = Object.entries(df).map(([type, d]) => `${type}: ${d.size}, ${d.reclaimable} reclaimable`).join("\n");
+    const busy = this.busyGlobal.prune;
+    const armed = this.confirm === "prune";
+    return h_flex().flex_none().h(26).px(12).gap(8).items_center().border_t(1).border_color(t.border).text_size(11)
+      .child(div().id("df").flex_1().min_w(0).truncate().text_color(t.dim).tooltip(tip).child(parts.join(" · ")))
+      .child(busy ? this.spinner(t, busy) : this.button(t, "prune", armed ? "prune?" : "prune",
+        armed ? "Click again to prune"
+          : "docker system prune: remove stopped containers, unused networks, dangling images and build cache. Volumes are kept.",
+        (cx) => { if (this.confirmed("prune", cx)) this.prune(cx); }, armed ? t.blocked : null));
   }
 
   render(cx) {
     const t = theme();
     const running = this.containers.filter((c) => c.state === "running").length;
+    const problems = this.containers.filter(isProblem).length;
     const context = this.context && this.context !== "default" ? this.context : null;
+    const focused = this.focus.is_focused();
+    const footer = this.footer(t);
+    const modeTip = {
+      all: "Showing all containers: click to show only running",
+      running: "Showing running only: click to show all",
+      problems: "Showing only containers that need attention: click to show all",
+    }[this.mode];
     return v_flex().id("root").size_full().bg(t.chrome).text_color(t.foreground)
+      .track_focus(this.focus)
+      .on_key_down((e, cx) => this.onKey(e, cx))
       .child(h_flex().flex_none().h(34).px(12).gap(8).items_center().border_b(1).border_color(t.border)
         .child(div().flex_none().font_semibold().text_size(12.5).child("Containers"))
         .child(div().flex_none().text_size(11).text_color(t.dim).child(this.loaded && !this.error ? `${running} running` : ""))
+        .when(problems > 0 && !this.error, (el) => el.child(this.button(t, "problems", `⚠ ${problems}`,
+          this.mode === "problems" ? "Show all containers"
+            : `${problems} need${problems === 1 ? "s" : ""} attention (unhealthy, restarting or failed): click to show only them`,
+          (cx) => this.setMode(this.mode === "problems" ? "all" : "problems", cx), t.blocked)))
         .child(div().flex_1().min_w(0))
         .when(Boolean(context), (el) => el.child(div().id("context").flex_shrink(1).min_w(0).truncate().text_size(11)
           .text_color(t.working).tooltip(`docker context: ${context}`).child(context)))
-        .child(this.button(t, "toggle-stopped", this.showStopped ? "all" : "running",
-          this.showStopped ? "Showing all containers: click to show only running" : "Showing running only: click to show all",
-          (cx) => this.setShowStopped(!this.showStopped, cx)))
+        .child(this.button(t, "toggle-mode", this.mode, modeTip,
+          (cx) => this.setMode(this.mode === "all" ? "running" : "all", cx)))
         .child(this.button(t, "refresh", "↻", "Refresh now", (cx) => {
           this.refresh(cx, true);
           this.refreshStats(cx);
           this.refreshContext(cx);
+          this.refreshDf(cx);
         })))
       .child(div().flex_none().px(8).pt(6)
         .child(Input.new(this.filter).h(26).px(8).rounded(5).border_1().border_color(t.border)
           .text_size(11.5).text_color(t.foreground)))
-      .child(div().id("list").flex_1().min_h(0).overflow_y_scrollbar().p(6).child(this.body(t)));
+      .child(div().id("list").flex_1().min_h(0).overflow_y_scrollbar().p(6).child(this.body(t, focused)))
+      .when(Boolean(footer), (el) => el.child(footer));
   }
 }
