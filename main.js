@@ -29,13 +29,28 @@ function parseLabels(text) {
   return labels;
 }
 
-// "0.0.0.0:8080->80/tcp, [::]:8080->80/tcp" → "8080→80"
-function shortPorts(text) {
-  const seen = new Set();
+// "0.0.0.0:8080->80/tcp, [::]:8080->80/tcp" → [{ host: "8080", label: "8080→80", tcp: true }]
+function parsePorts(text) {
+  const seen = new Map();
   for (const m of (text ?? "").matchAll(/:(\d+)->(\d+)\/(tcp|udp)/g)) {
-    seen.add(m[3] === "udp" ? `${m[1]}→${m[2]}/udp` : `${m[1]}→${m[2]}`);
+    const tcp = m[3] === "tcp";
+    const label = tcp ? `${m[1]}→${m[2]}` : `${m[1]}→${m[2]}/udp`;
+    if (!seen.has(label)) seen.set(label, { host: m[1], label, tcp });
   }
-  return [...seen].join("  ");
+  return [...seen.values()];
+}
+
+// "Up 2 minutes (unhealthy)" → "unhealthy"; null when there's no healthcheck.
+function parseHealth(status) {
+  const m = /\((healthy|unhealthy|health: starting)\)/.exec(status ?? "");
+  return m ? (m[1] === "health: starting" ? "starting" : m[1]) : null;
+}
+
+// Dot color: health overrides plain "running" when a healthcheck exists.
+function dotColor(c) {
+  if (c.state === "running" && c.health === "unhealthy") return "blocked";
+  if (c.state === "running" && c.health === "starting") return "working";
+  return STATE_COLOR[c.state] ?? "unknown";
 }
 
 function parse(stdout) {
@@ -51,7 +66,8 @@ function parse(stdout) {
         image: c.Image,
         state: c.State,
         status: c.Status,
-        ports: shortPorts(c.Ports),
+        ports: parsePorts(c.Ports),
+        health: parseHealth(c.Status),
         project: labels["com.docker.compose.project"] ?? NO_PROJECT,
         service: labels["com.docker.compose.service"],
       };
@@ -68,6 +84,8 @@ export default class Containers extends View {
     this.collapsed = {};
     this.busy = {};
     this.hovered = null;
+    this.busyProject = {};
+    this.hoveredGroup = null;
     if (checking()) return;
     cx.timer.every(POLL_MS, (cx) => {
       if (window()?.visible === false) return;
@@ -114,6 +132,30 @@ export default class Containers extends View {
       this.loading = false;
       this.refresh(cx);
     });
+  }
+
+  // docker compose v2 finds a project's containers by label, so no compose file is needed.
+  actProject(project, verb, cx) {
+    if (this.busyProject[project]) return;
+    this.busyProject[project] = verb;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("docker", ["compose", "-p", project, verb], { timeout: 300000 });
+        if (r.code !== 0) {
+          notify({ title: `docker compose ${verb} ${project} failed`, body: r.stderr.trim(), level: "error" });
+        }
+      } catch (e) {
+        notify({ title: `docker compose ${verb} ${project} failed`, body: String(e?.message ?? e), level: "error" });
+      }
+      delete this.busyProject[project];
+      this.loading = false;
+      this.refresh(cx);
+    });
+  }
+
+  openProjectLogs(project) {
+    run("tab.new", { name: `logs: ${project}`, argv: ["docker", "compose", "-p", project, "logs", "-f", "--tail", "100"] });
   }
 
   openLogs(c) {
@@ -169,27 +211,51 @@ export default class Containers extends View {
       .child(h_flex().gap(8).items_center()
         .child(busy
           ? div().flex_none().w(8).text_size(10).text_color(t.working).frames(["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], 90)
-          : div().flex_none().size(8).rounded(4).bg(t[STATE_COLOR[c.state] ?? "unknown"]))
+          : div().id(`dot-${c.id}`).flex_none().size(8).rounded(4).bg(t[dotColor(c)])
+            .tooltip(c.health ? `${c.state}, ${c.health}` : c.state))
         .child(div().flex_1().min_w(0).truncate().text_size(12.5)
           .text_color(running ? t.foreground : t.muted).tooltip(c.name).child(label))
         .when(hovered && !busy, (el) => el.child(actions))
         .when(Boolean(busy), (el) => el.child(div().flex_none().text_size(11).text_color(t.working).child(`${busy}…`))))
       .child(h_flex().pl(16).gap(8).text_size(11).text_color(t.dim)
         .child(div().flex_1().min_w(0).truncate().tooltip(c.image).child(c.status))
-        .when(Boolean(c.ports), (el) => el.child(div().flex_none().text_color(t.muted).child(c.ports))));
+        .when(c.ports.length > 0, (el) => el.child(h_flex().flex_none().gap(6).text_color(t.muted)
+          .children(c.ports.map((p) => this.portLink(t, c, p))))));
+  }
+
+  portLink(t, c, p) {
+    const el = div().id(`port-${c.id}-${p.label}`).child(p.label);
+    if (!p.tcp) return el;
+    const url = `http://localhost:${p.host}`;
+    return el.cursor_pointer().hover((s) => s.text_color(t.foreground).underline())
+      .tooltip(`Open ${url}`)
+      .on_click((_e, cx) => { cx.stop_propagation(); cx.open_url(url); });
   }
 
   group(t, g) {
     const closed = this.collapsed[g.name];
     const up = g.items.filter((c) => c.state === "running").length;
-    const title = g.name === NO_PROJECT ? "standalone" : g.name;
+    const compose = g.name !== NO_PROJECT;
+    const title = compose ? g.name : "standalone";
+    const busy = this.busyProject[g.name];
+    const showActions = compose && !busy && this.hoveredGroup === g.name;
+    const actions = h_flex().flex_none().gap(2).items_center().font_normal()
+      .when(up > 0, (el) => el.child(this.button(t, `gstop-${g.name}`, "■", "Stop project", (cx) => this.actProject(g.name, "stop", cx))))
+      .when(up < g.items.length, (el) => el.child(this.button(t, `gstart-${g.name}`, "▶", "Start project", (cx) => this.actProject(g.name, "start", cx))))
+      .child(this.button(t, `grestart-${g.name}`, "↻", "Restart project", (cx) => this.actProject(g.name, "restart", cx)))
+      .child(this.button(t, `glogs-${g.name}`, "logs", "Follow project logs in a new tab", () => this.openProjectLogs(g.name)));
     return v_flex().gap(1)
       .child(h_flex().id(`g-${g.name}`).px(8).py(4).gap(6).items_center().rounded(4).cursor_pointer()
         .text_size(11).font_semibold().text_color(t.muted).hover((s) => s.text_color(t.foreground))
+        .on_hover((h, cx) => { this.hoveredGroup = h ? g.name : (this.hoveredGroup === g.name ? null : this.hoveredGroup); cx.notify(); })
         .on_click((_e, cx) => { this.collapsed[g.name] = !closed; cx.notify(); })
         .child(div().flex_none().w(10).child(closed ? "▸" : "▾"))
         .child(div().flex_1().min_w(0).truncate().child(title))
-        .child(div().flex_none().text_color(t.dim).font_normal().child(`${up}/${g.items.length}`)))
+        .when(showActions, (el) => el.child(actions))
+        .when(Boolean(busy), (el) => el.child(h_flex().flex_none().gap(4).font_normal().text_color(t.working)
+          .child(div().frames(["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], 90))
+          .child(`${busy}…`)))
+        .when(!showActions && !busy, (el) => el.child(div().flex_none().text_color(t.dim).font_normal().child(`${up}/${g.items.length}`))))
       .when(!closed, (el) => el.children(g.items.map((c) => this.row(t, c))));
   }
 
