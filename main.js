@@ -10,9 +10,19 @@ const POLL_MS = 4000;
 const STATS_MS = 10000;
 // An exit within this long of our own stop/restart is expected, not a crash.
 const EXPECTED_EXIT_MS = 30000;
+const EVENTS_OVERLAP_S = 30;
+// After the window was hidden, exits from at most this long ago are reported.
+const EVENTS_MAX_BACKLOG_S = 3600;
+// This many exits of one container within LOOP_WINDOW_MS is a crash loop,
+// reported once and then muted for LOOP_MUTE_MS.
+const LOOP_COUNT = 3;
+const LOOP_WINDOW_MS = 60000;
+const LOOP_MUTE_MS = 300000;
 const CONFIRM_MS = 3000;
 // Exits seen within this long of each other become one notification.
 const EXIT_BATCH_MS = 10000;
+// ...but a batch is never held longer than this.
+const EXIT_MAX_WAIT_MS = 30000;
 const NO_PROJECT = "\u0000standalone";
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -27,25 +37,47 @@ const STATE_COLOR = {
   dead: "blocked",
 };
 
+// `docker ps` joins labels with commas, and some values (compose's
+// config_files, depends_on) are comma lists themselves: a piece without "="
+// continues the previous value.
 function parseLabels(text) {
   const labels = {};
+  let last = null;
   for (const pair of (text ?? "").split(",")) {
     const i = pair.indexOf("=");
-    if (i > 0) labels[pair.slice(0, i)] = pair.slice(i + 1);
+    if (i > 0) {
+      last = pair.slice(0, i);
+      labels[last] = pair.slice(i + 1);
+    } else if (last) {
+      labels[last] += `,${pair}`;
+    }
   }
   return labels;
 }
 
-// "0.0.0.0:8080->80/tcp, [::]:8080->80/tcp" → [{ host: "8080", label: "8080→80", tcp: true }]
+// "0.0.0.0:8080->80/tcp, [::]:8080->80/tcp, 127.0.0.1:9000-9001->9000-9001/tcp"
+// → [{ ip: "0.0.0.0", host: "8080", label: "8080→80", tcp: true }, …]
 function parsePorts(text) {
   const seen = new Map();
-  for (const m of (text ?? "").matchAll(/:(\d+)->(\d+)\/(tcp|udp)/g)) {
-    const tcp = m[3] === "tcp";
-    const label = tcp ? `${m[1]}→${m[2]}` : `${m[1]}→${m[2]}/udp`;
-    const tls = m[2] === "443" || m[2] === "8443";
-    if (!seen.has(label)) seen.set(label, { host: m[1], label, tcp, tls });
+  for (const part of (text ?? "").split(",")) {
+    const m = /^\s*(?:(.*):)?(\d+)(?:-(\d+))?->(\d+)(?:-(\d+))?\/(tcp|udp|sctp)\s*$/.exec(part);
+    if (!m) continue; // exposed but not published, e.g. "80/tcp"
+    const [, ip, h1, h2, c1, c2, proto] = m;
+    const tcp = proto === "tcp";
+    const range = `${h2 ? `${h1}-${h2}` : h1}→${c2 ? `${c1}-${c2}` : c1}`;
+    const label = tcp ? range : `${range}/${proto}`;
+    const tls = c1 === "443" || c1 === "8443";
+    if (!seen.has(label)) seen.set(label, { ip: ip ?? "", host: h1, label, tcp, tls });
   }
   return [...seen.values()];
+}
+
+// The host part of a docker endpoint, or null when the daemon is on this machine.
+// "ssh://me@box:22" → "box", "tcp://10.0.0.5:2376" → "10.0.0.5", "unix:///…" → null
+function remoteHost(endpoint) {
+  const m = /^(?:ssh|tcp|https?):\/\/(?:[^@/]*@)?(\[[^\]]+\]|[^:/]+)/.exec(endpoint ?? "");
+  if (!m || m[1] === "localhost" || m[1] === "127.0.0.1" || m[1] === "[::1]") return null;
+  return m[1];
 }
 
 // "Up 2 minutes (unhealthy)" → "unhealthy"; null when there's no healthcheck.
@@ -120,6 +152,7 @@ export default class Containers extends View {
     this.containers = [];
     this.stats = {};
     this.context = null;
+    this.host = null;
     this.error = null;
     this.loaded = false;
     this.loading = false;
@@ -132,7 +165,16 @@ export default class Containers extends View {
     this.busyProject = {};
     this.expectedExit = {};
     this.pendingExits = [];
+    this.firstPending = 0;
     this.exitTimer = null;
+    // docker events are read in windows: [eventsUntil - overlap, now - 2s).
+    this.startedAt = Date.now() / 1000;
+    this.eventsUntil = this.startedAt;
+    this.eventsLoading = false;
+    this.seenEvents = new Map();
+    this.dies = {};
+    this.muted = {};
+    this.unhealthy = {};
     this.confirm = null;
     this.hovered = null;
     this.hoveredGroup = null;
@@ -143,6 +185,7 @@ export default class Containers extends View {
     cx.timer.every(POLL_MS, (cx) => {
       if (window()?.visible === false) return;
       this.refresh(cx);
+      this.refreshEvents(cx);
     });
     cx.timer.every(STATS_MS, (cx) => {
       if (window()?.visible === false) return;
@@ -164,9 +207,7 @@ export default class Containers extends View {
       try {
         const r = await exec("docker", ["ps", "-a", "--no-trunc", "--format", "{{json .}}"], { timeout: 10000 });
         if (r.code === 0) {
-          const next = parse(r.stdout);
-          if (this.loaded && !this.error) this.reportExits(next, cx);
-          this.containers = next;
+          this.containers = parse(r.stdout);
           this.error = null;
           if (!this.statsLoaded) this.refreshStats(cx);
         } else {
@@ -211,33 +252,127 @@ export default class Containers extends View {
       } catch {
         this.context = null;
       }
+      try {
+        const r = await exec("docker", ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], { timeout: 5000 });
+        this.host = r.code === 0 ? remoteHost(r.stdout.trim()) : null;
+      } catch {
+        this.host = null;
+      }
       cx.notify();
     });
   }
 
-  // Notify when a running container exits without us having asked it to.
-  // A stack going down spans several polls, so exits are held until none
-  // has arrived for EXIT_BATCH_MS and then reported together.
-  reportExits(next, cx) {
-    const before = new Map(this.containers.map((c) => [c.id, c.state]));
-    const now = Date.now();
-    for (const c of next) {
-      if (before.get(c.id) !== "running" || (c.state !== "exited" && c.state !== "dead")) continue;
-      if (now - (this.expectedExit[c.id] ?? 0) < EXPECTED_EXIT_MS) continue;
-      this.pendingExits.push({ ...c, code: exitCode(c.status) });
-      this.exitTimer?.cancel();
-      this.exitTimer = cx.timer.after(EXIT_BATCH_MS, () => this.flushExits());
+  // Exits, crash loops and health changes come from `docker events` rather
+  // than from diffing polls: that also sees `--rm` containers, which are gone
+  // before the next poll, and containers that restart between two polls.
+  // exec can't follow a stream, so each poll reads a past window; windows
+  // overlap and seenEvents drops repeats.
+  refreshEvents(cx) {
+    if (this.eventsLoading) return;
+    const now = Date.now() / 1000;
+    // --until in the future makes docker wait for it: stay behind the clock.
+    const until = now - 2;
+    const since = Math.max(this.eventsUntil - EVENTS_OVERLAP_S, this.startedAt, now - EVENTS_MAX_BACKLOG_S);
+    if (until <= since) return;
+    this.eventsLoading = true;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("docker", ["events", "--since", since.toFixed(3), "--until", until.toFixed(3),
+          "--filter", "type=container", "--format", "{{json .}}"], { timeout: 10000 });
+        if (r.code === 0) {
+          this.eventsUntil = until;
+          this.handleEvents(r.stdout, cx);
+        }
+      } catch {
+        // the main poll reports docker being unreachable
+      }
+      this.eventsLoading = false;
+      const keep = Date.now() - 2 * EVENTS_OVERLAP_S * 1000;
+      for (const [key, t] of this.seenEvents) if (t < keep) this.seenEvents.delete(key);
+      for (const id of Object.keys(this.expectedExit)) {
+        if (Date.now() - this.expectedExit[id] >= EXPECTED_EXIT_MS) delete this.expectedExit[id];
+      }
+    });
+  }
+
+  handleEvents(stdout, cx) {
+    for (const line of stdout.split("\n")) {
+      if (!line.trim()) continue;
+      let ev;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const id = ev.Actor?.ID;
+      const action = ev.Action ?? ev.status ?? "";
+      const key = `${ev.timeNano}:${id}:${action}`;
+      if (!id || this.seenEvents.has(key)) continue;
+      this.seenEvents.set(key, Date.now());
+      const a = ev.Actor.Attributes ?? {};
+      const c = {
+        id,
+        name: a.name ?? id.slice(0, 12),
+        image: a.image ?? "",
+        project: a["com.docker.compose.project"] ?? NO_PROJECT,
+        service: a["com.docker.compose.service"],
+      };
+      const at = ev.timeNano ? ev.timeNano / 1e6 : Date.now();
+      if (action === "die") this.onDie({ ...c, code: a.exitCode ?? null }, at, cx);
+      else if (action.startsWith("health_status")) this.onHealth(c, action.split(":").pop().trim());
     }
-    for (const id of Object.keys(this.expectedExit)) {
-      if (now - this.expectedExit[id] >= EXPECTED_EXIT_MS) delete this.expectedExit[id];
+  }
+
+  onDie(c, at, cx) {
+    const now = Date.now();
+    if (now - (this.expectedExit[c.id] ?? 0) < EXPECTED_EXIT_MS) return;
+    if ((this.muted[c.id] ?? 0) > now) return;
+    const dies = (this.dies[c.id] ?? []).filter((t) => at - t < LOOP_WINDOW_MS);
+    dies.push(at);
+    this.dies[c.id] = dies;
+    if (dies.length >= LOOP_COUNT) {
+      this.pendingExits = this.pendingExits.filter((p) => p.id !== c.id);
+      delete this.dies[c.id];
+      this.muted[c.id] = now + LOOP_MUTE_MS;
+      notify({
+        title: `${c.service ?? c.name} is crash looping`,
+        body: `Exited ${dies.length} times in a minute${c.code ? `, last with ${c.code}` : ""}. Muted for 5 minutes.`,
+        level: "error",
+        action: { name: "tab.new", args: this.logsTab(c) },
+      });
+      return;
+    }
+    this.pendingExits.push(c);
+    if (!this.firstPending) this.firstPending = now;
+    this.exitTimer?.cancel();
+    const wait = Math.max(0, Math.min(EXIT_BATCH_MS, this.firstPending + EXIT_MAX_WAIT_MS - now));
+    this.exitTimer = cx.timer.after(wait, () => this.flushExits());
+  }
+
+  // Docker repeats health_status on every check; alert once per turn to unhealthy.
+  onHealth(c, status) {
+    if (status === "unhealthy") {
+      if (this.unhealthy[c.id] || (this.muted[c.id] ?? 0) > Date.now()) return;
+      this.unhealthy[c.id] = true;
+      notify({
+        title: `${c.service ?? c.name} is unhealthy`,
+        body: c.project === NO_PROJECT ? c.image : `${c.project} · ${c.image}`,
+        level: "warning",
+        action: { name: "tab.new", args: this.logsTab(c) },
+      });
+    } else if (status === "healthy") {
+      delete this.unhealthy[c.id];
     }
   }
 
   flushExits() {
     const exits = this.pendingExits;
     this.pendingExits = [];
+    this.firstPending = 0;
     this.exitTimer = null;
     if (exits.length === 0) return;
+    // A `--rm` container is gone by now, and so are its logs.
+    const exists = new Set(this.containers.map((c) => c.id));
     // 0 is a clean exit and 143 is SIGTERM, what `docker stop` sends.
     const failed = exits.filter((c) => c.code !== "0" && c.code !== "143").length;
     const level = failed ? "warning" : "info";
@@ -247,7 +382,7 @@ export default class Containers extends View {
         title: `${c.service ?? c.name} exited${c.code ? ` (${c.code})` : ""}`,
         body: c.project === NO_PROJECT ? c.image : `${c.project} · ${c.image}`,
         level,
-        action: { name: "tab.new", args: this.logsTab(c) },
+        action: exists.has(c.id) ? { name: "tab.new", args: this.logsTab(c) } : undefined,
       });
       return;
     }
@@ -452,10 +587,24 @@ export default class Containers extends View {
           .children(c.ports.map((p) => this.portLink(t, c, p))))));
   }
 
+  // Where a published port is reachable from here; null when it isn't.
+  portUrl(p) {
+    const any = !p.ip || p.ip === "0.0.0.0" || p.ip === "::" || p.ip === "[::]";
+    const loopback = /^(127\.|::1$|\[::1\]$|localhost$)/.test(p.ip);
+    let host;
+    if (this.host) {
+      if (loopback) return null; // bound to the remote machine's loopback
+      host = any ? this.host : p.ip;
+    } else {
+      host = any || loopback ? "localhost" : p.ip;
+    }
+    return `${p.tls ? "https" : "http"}://${host}:${p.host}`;
+  }
+
   portLink(t, c, p) {
     const el = div().id(`port-${c.id}-${p.label}`).child(p.label);
-    if (!p.tcp) return el;
-    const url = `${p.tls ? "https" : "http"}://localhost:${p.host}`;
+    const url = p.tcp ? this.portUrl(p) : null;
+    if (!url) return el;
     return el.cursor_pointer().hover((s) => s.text_color(t.foreground).underline())
       .tooltip(`Open ${url}`)
       .on_click((_e, cx) => { cx.stop_propagation(); cx.open_url(url); });
