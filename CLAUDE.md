@@ -1,0 +1,34 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+A [Herdr](https://herdr.dev) mod: a right-docked side panel listing Docker containers grouped by compose project, with stop/start/restart, logs and shell actions. The whole mod is `main.js` (one view class) plus `mod.json` (dock placement, size, command-palette entry). No build step, no package manager, no tests.
+
+## Commands
+
+- `./install.sh` — copies `main.js` and `mod.json` into `${HERDR_APP_HOME:-~/.config/herdr-app}/mods/containers` and runs `herdr-app check` on it. Re-run after every edit; Herdr hot-reloads the copied folder but does not watch a symlink (the script removes one if present).
+- `herdr-app check <dir>` — validates the mod; this is the closest thing to a test. Inside `init`, `checking()` returns true during a check, so the mod skips polling/exec then.
+- `git config core.hooksPath .githooks` — enables the local commit-msg hook.
+- `scripts/check-commit-msg.sh <file>` (or message on stdin) — the Conventional Commits check used by the hook and by CI (every pushed commit and PR titles).
+
+## Runtime / API
+
+- `main.js` is an ES module run by Herdr's GPUI-based JS runtime, not Node or a browser. Imports come from `gpui-kit` (`View`, `div`), `gpui-base` (`v_flex`, `h_flex`) and `herdr` (`exec`, `theme`, `run`, `notify`, `window`, `checking`).
+- `gpui-kit.d.ts` and `jsconfig.json` are written by Herdr (gitignored) and describe that API — consult `gpui-kit.d.ts` for available element methods and `herdr` functions rather than guessing. `strictNullChecks` is off intentionally because view state is assigned in `init`, not a constructor.
+- View lifecycle: `init(props, cx)` sets state; `render(cx)` builds the element tree with a chained builder API (`.child`, `.when`, `.hover`, `.on_click`, …); mutate fields then call `cx.notify()` to re-render; async work goes through `cx.spawn(async (cx) => …)`; timers via `cx.timer.every`.
+- Interactive elements need a stable `.id(...)` (rows/buttons use container-id-based ids).
+- Colors come from `theme()` status keys (`done`, `working`, `idle`, `dim`, `blocked`, `unknown`, plus `muted`, `hover`, `chrome`, `border`, `foreground`); `STATE_COLOR` maps docker `State` to these.
+
+## Architecture notes
+
+- Data: polls `docker ps -a --no-trunc --format '{{json .}}'` every 4 s (skipped while the Herdr window is hidden) and parses one JSON object per line. Compose grouping comes from the `com.docker.compose.project`/`.service` labels; containers without a project go into a sentinel `NO_PROJECT` group sorted last and shown as "standalone".
+- `this.loading` guards against overlapping refreshes; actions and the manual refresh button reset it to force an immediate refresh.
+- Actions (`act`) shell out to `docker <verb> <id>`, track per-container `busy` state for the spinner, and report failures via `notify`.
+- Logs and shell open as new Herdr tabs via `run("tab.new", { argv })`; the shell runs `sh -c` that prefers bash if the image has it.
+- Uses whatever the current docker context is; no host/socket configuration.
+
+## Commits
+
+Conventional Commits: `<type>(<scope>)!: <description>`, subject ≤ 100 chars, blank line before body. Types: `feat fix docs style refactor perf test build ci chore revert`.
