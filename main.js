@@ -11,6 +11,8 @@ const STATS_MS = 10000;
 // An exit within this long of our own stop/restart is expected, not a crash.
 const EXPECTED_EXIT_MS = 30000;
 const CONFIRM_MS = 3000;
+// Exits seen within this long of each other become one notification.
+const EXIT_BATCH_MS = 10000;
 const NO_PROJECT = "\u0000standalone";
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -129,6 +131,8 @@ export default class Containers extends View {
     this.busy = {};
     this.busyProject = {};
     this.expectedExit = {};
+    this.pendingExits = [];
+    this.exitTimer = null;
     this.confirm = null;
     this.hovered = null;
     this.hoveredGroup = null;
@@ -161,7 +165,7 @@ export default class Containers extends View {
         const r = await exec("docker", ["ps", "-a", "--no-trunc", "--format", "{{json .}}"], { timeout: 10000 });
         if (r.code === 0) {
           const next = parse(r.stdout);
-          if (this.loaded && !this.error) this.reportExits(next);
+          if (this.loaded && !this.error) this.reportExits(next, cx);
           this.containers = next;
           this.error = null;
           if (!this.statsLoaded) this.refreshStats(cx);
@@ -212,23 +216,62 @@ export default class Containers extends View {
   }
 
   // Notify when a running container exits without us having asked it to.
-  reportExits(next) {
+  // A stack going down spans several polls, so exits are held until none
+  // has arrived for EXIT_BATCH_MS and then reported together.
+  reportExits(next, cx) {
     const before = new Map(this.containers.map((c) => [c.id, c.state]));
     const now = Date.now();
     for (const c of next) {
       if (before.get(c.id) !== "running" || (c.state !== "exited" && c.state !== "dead")) continue;
       if (now - (this.expectedExit[c.id] ?? 0) < EXPECTED_EXIT_MS) continue;
-      const code = exitCode(c.status);
-      notify({
-        title: `${c.service ?? c.name} exited${code ? ` (${code})` : ""}`,
-        body: c.project === NO_PROJECT ? c.image : `${c.project} · ${c.image}`,
-        level: code === "0" ? "info" : "warning",
-        action: { name: "tab.new", args: this.logsTab(c) },
-      });
+      this.pendingExits.push({ ...c, code: exitCode(c.status) });
+      this.exitTimer?.cancel();
+      this.exitTimer = cx.timer.after(EXIT_BATCH_MS, () => this.flushExits());
     }
     for (const id of Object.keys(this.expectedExit)) {
       if (now - this.expectedExit[id] >= EXPECTED_EXIT_MS) delete this.expectedExit[id];
     }
+  }
+
+  flushExits() {
+    const exits = this.pendingExits;
+    this.pendingExits = [];
+    this.exitTimer = null;
+    if (exits.length === 0) return;
+    // 0 is a clean exit and 143 is SIGTERM, what `docker stop` sends.
+    const failed = exits.filter((c) => c.code !== "0" && c.code !== "143").length;
+    const level = failed ? "warning" : "info";
+    if (exits.length === 1) {
+      const c = exits[0];
+      notify({
+        title: `${c.service ?? c.name} exited${c.code ? ` (${c.code})` : ""}`,
+        body: c.project === NO_PROJECT ? c.image : `${c.project} · ${c.image}`,
+        level,
+        action: { name: "tab.new", args: this.logsTab(c) },
+      });
+      return;
+    }
+    // "shop: api, db, web +9 more" per project.
+    const byProject = new Map();
+    for (const c of exits) {
+      const name = c.project === NO_PROJECT ? "standalone" : c.project;
+      if (!byProject.has(name)) byProject.set(name, []);
+      byProject.get(name).push(c.service ?? c.name);
+    }
+    const body = [...byProject].map(([project, names]) => {
+      const shown = names.slice(0, 4).join(", ");
+      return `${project}: ${shown}${names.length > 4 ? ` +${names.length - 4} more` : ""}`;
+    }).join("\n");
+    const projects = new Set(exits.map((c) => c.project));
+    const only = projects.size === 1 ? [...projects][0] : null;
+    notify({
+      title: `${exits.length} containers exited${failed ? ` (${failed} with errors)` : ""}`,
+      body,
+      level,
+      action: only && only !== NO_PROJECT
+        ? { name: "tab.new", args: { name: `logs: ${only}`, argv: ["docker", "compose", "-p", only, "logs", "-f", "--tail", "100"] } }
+        : undefined,
+    });
   }
 
   expectExit(containers) {
