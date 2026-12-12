@@ -1,0 +1,4 @@
+# written into the mod folder by Herdr on every start
+jsconfig.json
+gpui-kit.d.ts
+*.error
