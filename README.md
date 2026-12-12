@@ -2,6 +2,8 @@
 
 A [Herdr](https://herdr.dev) side panel that lists Docker containers live, grouped by compose project.
 
+![Containers panel](preview.png)
+
 - Coloured dot per state (running / restarting / paused / exited / dead, red when unhealthy), uptime, CPU and memory, and published ports. Click a port to open it, on the remote host when the docker context points at one.
 - Exited containers show what their code usually means (137 killed / out of memory, 139 segfault, …).
 - Hover a row: **■/▶** stop/start, **⏸** pause, **↻** restart, **rm** (click twice), **logs** (`docker logs -f` in a new tab), **sh** (shell via `docker exec -it`, bash if present), **i** inspect, **⧉** copy the name (shift-click: full ID).
@@ -18,13 +20,31 @@ With the panel focused: `/` filter, `↓`/`j` and `↑`/`k` move, `enter` logs, 
 
 ## Install
 
+Ask Herdr's agent to add it (with this repo's link, or `herdr.dev/mods/gcaton/herdr-container-mod`), or copy the folder yourself:
+
+```sh
+git clone https://github.com/gcaton/herdr-container-mod
+cp -r herdr-container-mod/mods/containers ~/.config/herdr-app/mods/
+herdr-app check ~/.config/herdr-app/mods/containers
+```
+
+Herdr docks it on the right the first time it sees the folder. It's also in the command palette as **Docker containers**.
+
+Needs `docker` with compose v2 on PATH. It uses whatever the current docker context is.
+
+### What it runs
+
+It runs `docker` commands (listing, stats, events, disk usage, and the actions you click), opens tabs running `docker logs`/`exec`/`inspect`/`compose`, and opens port URLs in your browser. It reads the compose files named in your containers' labels only to check they exist on this machine. It makes no network requests of its own and sends nothing anywhere.
+
+## Developing
+
 ```sh
 ./install.sh
 ```
 
-This copies `main.js` and `mod.json` to `~/.config/herdr-app/mods/containers` and runs `herdr-app check`. Re-run it after every edit: Herdr hot-reloads the copy, but it doesn't watch a symlinked folder.
+This copies `mods/containers/` to `~/.config/herdr-app/mods/containers` and runs `herdr-app check`. Re-run it after every edit: Herdr hot-reloads the copy, but it doesn't watch a symlinked folder.
 
-Herdr docks it on the right the first time it sees the folder. It's also in the command palette as **Docker containers**.
+`RECIPE.md` describes the mod for an agent to rebuild it from scratch; keep it in step with the code, and retake `preview.png` when the look changes.
 
 ## Contributing
 
@@ -37,3 +57,7 @@ git config core.hooksPath .githooks
 ```
 
 CI runs the same check (`scripts/check-commit-msg.sh`) on every push, and on PR titles.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

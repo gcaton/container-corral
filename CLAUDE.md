@@ -4,19 +4,21 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A [Herdr](https://herdr.dev) mod: a right-docked side panel listing Docker containers grouped by compose project, with stop/start/restart, logs and shell actions. The whole mod is `main.js` (one view class) plus `mod.json` (dock placement, size, command-palette entry). No build step, no package manager, no tests.
+A [Herdr](https://herdr.dev) mod: a right-docked side panel listing Docker containers grouped by compose project, with stop/start/restart, logs and shell actions. The whole mod is `mods/containers/main.js` (one view class) plus `mods/containers/mod.json` (dock placement, size, `focusable`, command-palette entry). No build step, no package manager, no tests.
+
+Shared as a Herdr mod (herdr.dev/mods): the repo is laid out like Herdr's home (`mods/<name>/`), with `RECIPE.md` (a brief another agent rebuilds the mod from, sections fixed by Herdr's AGENTS.md: What you see, How it behaves, Built from, Watch out, Done when) and `preview.png` at the root, and the GitHub topic `herdr-mod`. Behaviour changes should update `RECIPE.md` and the README; look changes need a new `preview.png` (taken from a copy of the mod filtered to demo containers, so no real container names show).
 
 ## Commands
 
-- `./install.sh` — copies `main.js` and `mod.json` into `${HERDR_APP_HOME:-~/.config/herdr-app}/mods/containers` and runs `herdr-app check` on it. Re-run after every edit; Herdr hot-reloads the copied folder but does not watch a symlink (the script removes one if present).
+- `./install.sh` — copies `mods/containers/main.js` and `mod.json` into `${HERDR_APP_HOME:-~/.config/herdr-app}/mods/containers` and runs `herdr-app check` on it. Re-run after every edit; Herdr hot-reloads the copied folder but does not watch a symlink (the script removes one if present).
 - `herdr-app check <dir>` — validates the mod; this is the closest thing to a test. Inside `init`, `checking()` returns true during a check, so the mod skips polling/exec then.
 - `git config core.hooksPath .githooks` — enables the local commit-msg hook.
 - `scripts/check-commit-msg.sh <file>` (or message on stdin) — the Conventional Commits check used by the hook and by CI (every pushed commit and PR titles).
 
 ## Runtime / API
 
-- `main.js` is an ES module run by Herdr's GPUI-based JS runtime, not Node or a browser. Imports come from `gpui-kit` (`View`, `div`), `gpui-base` (`v_flex`, `h_flex`) and `herdr` (`exec`, `theme`, `run`, `notify`, `window`, `checking`).
-- `gpui-kit.d.ts` and `jsconfig.json` are written by Herdr (gitignored) and describe that API — consult `gpui-kit.d.ts` for available element methods and `herdr` functions rather than guessing. `strictNullChecks` is off intentionally because view state is assigned in `init`, not a constructor.
+- `mods/containers/main.js` is an ES module run by Herdr's GPUI-based JS runtime, not Node or a browser. Imports come from `gpui-kit` (`View`, `div`), `gpui-base` (`v_flex`, `h_flex`) and `herdr` (`exec`, `theme`, `run`, `notify`, `window`, `checking`, `readTextFile`, `nextCommand`).
+- `gpui-kit.d.ts` and `jsconfig.json` at the repo root are written by Herdr (gitignored) and describe that API — consult `gpui-kit.d.ts` for available element methods and `herdr` functions rather than guessing. `strictNullChecks` is off intentionally because view state is assigned in `init`, not a constructor.
 - View lifecycle: `init(props, cx)` sets state; `render(cx)` builds the element tree with a chained builder API (`.child`, `.when`, `.hover`, `.on_click`, …); mutate fields then call `cx.notify()` to re-render; async work goes through `cx.spawn(async (cx) => …)`; timers via `cx.timer.every`.
 - Interactive elements need a stable `.id(...)` (rows/buttons use container-id-based ids).
 - Colors come from `theme()` status keys (`done`, `working`, `idle`, `dim`, `blocked`, `unknown`, plus `muted`, `hover`, `chrome`, `border`, `foreground`); `STATE_COLOR` maps docker `State` to these.
@@ -28,7 +30,7 @@ A [Herdr](https://herdr.dev) mod: a right-docked side panel listing Docker conta
 - `docker stats --no-stream` runs on its own 10 s poll (keyed by container name), `docker system df` every 60 s; `docker context show`/`inspect` (the remote host for port links) only at init and on manual refresh.
 - Exit, crash-loop and unhealthy notifications come from `docker events`, not from diffing polls. `exec` can't stream, so each poll reads the window `[eventsUntil - 30 s, now - 2 s)` (`--until` in the future would block); `seenEvents` drops the overlap. The daemon keeps only a few hundred events, so after a gap over `EVENTS_GAP_S` (window hidden) the next poll diffs container lists instead (`diffExits`). A `stop` event within `STOP_GRACE_MS` of a `die` marks it requested (docker stop/compose down from anywhere); our own actions also set `expectedExit`. Exits are batched (`EXIT_BATCH_MS`, at most `EXIT_MAX_WAIT_MS`).
 - `parseLabels` joins comma pieces without `=` back onto the previous value: compose's `config_files` is itself a comma list. `up`/`pull`/`down` pass those files, `working_dir` and `environment_file` back to compose and are only offered when `readTextFile` finds the files here.
-- Keyboard: the root tracks `this.focus` and handles `on_key_down`; no `cx.bind_keys` (app-wide). Don't use `setBadge`: Herdr itself owns the app badge.
+- Keyboard: the root tracks `this.focus` and handles `on_key_down`; `nextCommand()` "focus" (from `pane.go`, thanks to `focusable`) focuses it; no `cx.bind_keys` (app-wide). Don't use `setBadge`: Herdr itself owns the app badge.
 - UI state (`mode`: all/running/problems, collapsed groups) persists in `localStorage`.
 - Actions (`act`) shell out to `docker <verb> <id>`, track per-container `busy` state for the spinner, and report failures via `notify`.
 - Logs and shell open as new Herdr tabs via `run("tab.new", { argv })`; the shell runs `sh -c` that prefers bash if the image has it.

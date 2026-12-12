@@ -4,7 +4,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { exec, theme, run, notify, window, checking, readTextFile } from "herdr";
+import { exec, theme, run, notify, window, checking, readTextFile, nextCommand } from "herdr";
 
 const POLL_MS = 4000;
 const STATS_MS = 10000;
@@ -204,6 +204,14 @@ function parseDf(stdout) {
   return df;
 }
 
+// "9.884GB" → "9.9GB", "61.58GB" → "62GB": the footer is narrow.
+function shortSize(size) {
+  const m = /^([\d.]+)\s*([A-Za-z]+)$/.exec(size ?? "");
+  if (!m) return size ?? "";
+  const n = Number(m[1]);
+  return `${n >= 10 ? Math.round(n) : Math.round(n * 10) / 10}${m[2]}`;
+}
+
 function loadJSON(key, fallback) {
   try {
     return JSON.parse(localStorage.getItem(key) ?? "null") ?? fallback;
@@ -276,6 +284,15 @@ export default class Containers extends View {
       this.moveSelection(1, cx);
     });
     if (checking()) return;
+    // "focusable" in mod.json: pane.go moves here and sends "focus".
+    cx.spawn(async (cx) => {
+      for (;;) {
+        if ((await nextCommand()) !== "focus") continue;
+        this.focus.focus();
+        if (!this.selected) this.moveSelection(1, cx);
+        cx.notify();
+      }
+    });
     cx.timer.every(POLL_MS, (cx) => {
       if (window()?.visible === false) return;
       const now = Date.now() / 1000;
@@ -1000,7 +1017,7 @@ export default class Containers extends View {
     if (!df || this.error) return null;
     const parts = [["Images", "Images"], ["Volumes", "Local Volumes"], ["Cache", "Build Cache"]]
       .filter(([, key]) => df[key])
-      .map(([label, key]) => `${label} ${df[key].size}`);
+      .map(([label, key]) => `${label} ${shortSize(df[key].size)}`);
     const tip = Object.entries(df).map(([type, d]) => `${type}: ${d.size}, ${d.reclaimable} reclaimable`).join("\n");
     const busy = this.busyGlobal.prune;
     const armed = this.confirm === "prune";
