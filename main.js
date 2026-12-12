@@ -12,13 +12,20 @@ const DF_MS = 60000;
 // An exit within this long of our own stop/restart is expected, not a crash.
 const EXPECTED_EXIT_MS = 30000;
 const EVENTS_OVERLAP_S = 30;
-// After the window was hidden, exits from at most this long ago are reported.
-const EVENTS_MAX_BACKLOG_S = 3600;
-// This many exits of one container within LOOP_WINDOW_MS is a crash loop,
-// reported once and then muted for LOOP_MUTE_MS.
-const LOOP_COUNT = 3;
-const LOOP_WINDOW_MS = 60000;
-const LOOP_MUTE_MS = 300000;
+// The daemon keeps only a few hundred events, so after a gap longer than
+// this (the window was hidden, docker was down) exits are found by comparing
+// container lists instead.
+const EVENTS_GAP_S = 60;
+// A second unrequested exit of one container within LOOP_WINDOW_MS means it
+// keeps crashing: reported once, then muted for LOOP_MUTE_MS. The window is
+// long because docker's restart backoff resets after 10 s of uptime, so a
+// slow loop exits only every half minute or so.
+const LOOP_COUNT = 2;
+const LOOP_WINDOW_MS = 600000;
+const LOOP_MUTE_MS = 900000;
+// `docker stop`, compose down and compose recreate send a "stop" event next
+// to the "die": an exit that close to one was asked for, wherever from.
+const STOP_GRACE_MS = 15000;
 const CONFIRM_MS = 3000;
 // Exits seen within this long of each other become one notification.
 const EXIT_BATCH_MS = 10000;
@@ -112,11 +119,19 @@ function describeCode(code, oom) {
 }
 
 // Needs a look: unhealthy, restarting, dead, or exited with an error.
-// 143 is what `docker stop` leaves behind, so it doesn't count.
-function isProblem(c) {
+// 143 is what `docker stop` leaves behind, and so is 137 when the process
+// ignored SIGTERM, so 137 counts only when it was an out-of-memory kill.
+function isProblem(c, oom = false) {
   if (c.state === "restarting" || c.state === "dead") return true;
   if (c.state === "running") return c.health === "unhealthy";
-  return c.state === "exited" && c.code != null && c.code !== "0" && c.code !== "143";
+  if (c.state !== "exited" || c.code == null) return false;
+  if (c.code === "137") return oom;
+  return c.code !== "0" && c.code !== "143";
+}
+
+// 4000 → "4 s", 180000 → "3 min"
+function span(ms) {
+  return ms < 60000 ? `${Math.max(1, Math.round(ms / 1000))} s` : `${Math.round(ms / 60000)} min`;
 }
 
 function splitList(text) {
@@ -236,9 +251,12 @@ export default class Containers extends View {
     this.pendingExits = [];
     this.firstPending = 0;
     this.exitTimer = null;
-    // docker events are read in windows: [eventsUntil - overlap, now - 2s).
-    this.startedAt = Date.now() / 1000;
-    this.eventsUntil = this.startedAt;
+    // docker events are read in windows: [eventsUntil - overlap, now - 2s),
+    // never reaching back before eventsFloor.
+    this.eventsFloor = Date.now() / 1000;
+    this.eventsUntil = this.eventsFloor;
+    this.diffNext = false;
+    this.stopped = {};
     this.eventsLoading = false;
     this.seenEvents = new Map();
     this.dies = {};
@@ -260,6 +278,13 @@ export default class Containers extends View {
     if (checking()) return;
     cx.timer.every(POLL_MS, (cx) => {
       if (window()?.visible === false) return;
+      const now = Date.now() / 1000;
+      if (now - this.eventsUntil > EVENTS_GAP_S) {
+        // Too long for the daemon's event history: diff the next poll instead.
+        this.eventsFloor = now;
+        this.eventsUntil = now;
+        this.diffNext = true;
+      }
       this.refresh(cx);
       this.refreshEvents(cx);
     });
@@ -288,7 +313,10 @@ export default class Containers extends View {
       try {
         const r = await exec("docker", ["ps", "-a", "--no-trunc", "--format", "{{json .}}"], { timeout: 10000 });
         if (r.code === 0) {
-          this.containers = parse(r.stdout);
+          const next = parse(r.stdout);
+          if (this.diffNext && this.loaded && !this.error) this.diffExits(next, cx);
+          this.diffNext = false;
+          this.containers = next;
           this.error = null;
           this.checkComposeFiles(cx);
           if (!this.statsLoaded) this.refreshStats(cx);
@@ -400,7 +428,7 @@ export default class Containers extends View {
     const now = Date.now() / 1000;
     // --until in the future makes docker wait for it: stay behind the clock.
     const until = now - 2;
-    const since = Math.max(this.eventsUntil - EVENTS_OVERLAP_S, this.startedAt, now - EVENTS_MAX_BACKLOG_S);
+    const since = Math.max(this.eventsUntil - EVENTS_OVERLAP_S, this.eventsFloor);
     if (until <= since) return;
     this.eventsLoading = true;
     cx.spawn(async (cx) => {
@@ -417,6 +445,9 @@ export default class Containers extends View {
       this.eventsLoading = false;
       const keep = Date.now() - 2 * EVENTS_OVERLAP_S * 1000;
       for (const [key, t] of this.seenEvents) if (t < keep) this.seenEvents.delete(key);
+      for (const id of Object.keys(this.stopped)) {
+        if (Date.now() - this.stopped[id] > 4 * STOP_GRACE_MS) delete this.stopped[id];
+      }
       for (const id of Object.keys(this.expectedExit)) {
         if (Date.now() - this.expectedExit[id] >= EXPECTED_EXIT_MS) delete this.expectedExit[id];
       }
@@ -448,15 +479,36 @@ export default class Containers extends View {
       const at = ev.timeNano ? ev.timeNano / 1e6 : Date.now();
       if (action === "oom") this.oom[id] = true;
       else if (action === "start") delete this.oom[id];
+      else if (action === "stop") this.onStop(id, at);
       else if (action === "die") this.onDie({ ...c, code: a.exitCode ?? null, oom: Boolean(this.oom[id]) }, at, cx);
       else if (action.startsWith("health_status")) this.onHealth(c, action.split(":").pop().trim());
     }
   }
 
+  // Exits during a gap in the event history: running before, stopped now.
+  // Without events a requested stop can't be told apart, except by its 143.
+  diffExits(next, cx) {
+    const before = new Map(this.containers.map((c) => [c.id, c.state]));
+    for (const c of next) {
+      if (before.get(c.id) !== "running" || (c.state !== "exited" && c.state !== "dead")) continue;
+      if (c.code === "143") continue;
+      this.onDie({ ...c, oom: false }, Date.now(), cx);
+    }
+  }
+
+  // A stop event usually comes just before its die, but not always after.
+  onStop(id, at) {
+    this.stopped[id] = at;
+    this.pendingExits = this.pendingExits.filter((p) => p.id !== id);
+    if (this.dies[id]) this.dies[id] = this.dies[id].filter((t) => Math.abs(t - at) >= STOP_GRACE_MS);
+  }
+
   onDie(c, at, cx) {
     const now = Date.now();
     if (now - (this.expectedExit[c.id] ?? 0) < EXPECTED_EXIT_MS) return;
+    if (Math.abs(at - (this.stopped[c.id] ?? -Infinity)) < STOP_GRACE_MS) return;
     if ((this.muted[c.id] ?? 0) > now) return;
+    if (this.pendingExits.some((p) => p.id === c.id && Math.abs(p.at - at) < 1000)) return;
     const dies = (this.dies[c.id] ?? []).filter((t) => at - t < LOOP_WINDOW_MS);
     dies.push(at);
     this.dies[c.id] = dies;
@@ -465,14 +517,14 @@ export default class Containers extends View {
       delete this.dies[c.id];
       this.muted[c.id] = now + LOOP_MUTE_MS;
       notify({
-        title: `${c.service ?? c.name} is crash looping`,
-        body: `Exited ${dies.length} times in a minute${c.code ? `, last with ${describeCode(c.code, c.oom)}` : ""}. Muted for 5 minutes.`,
+        title: `${c.service ?? c.name} keeps crashing`,
+        body: `Exited ${dies.length} times in ${span(at - dies[0])}${c.code ? `, last with ${describeCode(c.code, c.oom)}` : ""}. Muted for 15 minutes.`,
         level: "error",
         action: { name: "tab.new", args: this.logsTab(c) },
       });
       return;
     }
-    this.pendingExits.push(c);
+    this.pendingExits.push({ ...c, at });
     if (!this.firstPending) this.firstPending = now;
     this.exitTimer?.cancel();
     const wait = Math.max(0, Math.min(EXIT_BATCH_MS, this.firstPending + EXIT_MAX_WAIT_MS - now));
@@ -669,7 +721,7 @@ export default class Containers extends View {
 
   matches(c) {
     if (this.mode === "running" && c.state !== "running") return false;
-    if (this.mode === "problems" && !isProblem(c)) return false;
+    if (this.mode === "problems" && !isProblem(c, this.oom[c.id])) return false;
     if (!this.query) return true;
     const project = c.project === NO_PROJECT ? "" : c.project;
     return [c.name, c.service, c.image, project].some((s) => s && s.toLowerCase().includes(this.query));
@@ -799,7 +851,7 @@ export default class Containers extends View {
     const hovered = this.hovered === c.id || selected;
     const label = c.service ?? c.name;
     const stats = running ? this.stats[c.name] : null;
-    const problem = isProblem(c);
+    const problem = isProblem(c, this.oom[c.id]);
 
     return v_flex().id(`row-${c.id}`).px(10).py(5).gap(1).rounded(6)
       .when(selected, (el) => el.bg(t.hover))
@@ -963,7 +1015,7 @@ export default class Containers extends View {
   render(cx) {
     const t = theme();
     const running = this.containers.filter((c) => c.state === "running").length;
-    const problems = this.containers.filter(isProblem).length;
+    const problems = this.containers.filter((c) => isProblem(c, this.oom[c.id])).length;
     const context = this.context && this.context !== "default" ? this.context : null;
     const focused = this.focus.is_focused();
     const footer = this.footer(t);

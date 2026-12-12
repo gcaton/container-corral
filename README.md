@@ -6,10 +6,10 @@ A [Herdr](https://herdr.dev) side panel that lists Docker containers live, group
 - Exited containers show what their code usually means (137 killed / out of memory, 139 segfault, …).
 - Hover a row: **■/▶** stop/start, **⏸** pause, **↻** restart, **rm** (click twice), **logs** (`docker logs -f` in a new tab), **sh** (shell via `docker exec -it`, bash if present), **i** inspect, **⧉** copy the name (shift-click: full ID).
 - Hover a project header: stop/start/restart the whole project, remove its stopped containers, follow its logs. **⋯** opens `up`, `pull`, `down` (click twice) and `folder`, which run compose with the project's own files in a new tab, when those files are on this machine.
-- Header: a **⚠ N** count of containers that need attention (unhealthy, restarting, dead, exited with an error); click it to show only those. `all` / `running` toggle, docker context name, manual refresh.
+- Header: a **⚠ N** count of containers that need attention (unhealthy, restarting, dead, exited with an error; 137 only when it was out of memory); click it to show only those. `all` / `running` toggle, docker context name, manual refresh.
 - Filter box for name, image or project.
 - Footer: disk used by images, volumes and build cache, and **prune** (`docker system prune -f`, click twice; volumes are kept).
-- Notifications when containers exit on their own (batched when a stack goes down), crash loop (once, then muted for 5 minutes) or turn unhealthy. Containers started with `--rm` are included.
+- Notifications when containers exit on their own (batched when a stack goes down), keep crashing (a second exit within 10 minutes; then muted for 15) or turn unhealthy. Containers started with `--rm` are included. Stops you ask for, here or with `docker stop` / `compose down` elsewhere, aren't reported.
 - Polls `docker ps -a` every 4 s, paused while the Herdr window is hidden. Uses the current docker context (`docker context use ...`).
 
 ### Keys
