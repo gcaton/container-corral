@@ -3,11 +3,16 @@
 // Talks to whatever the current docker context points at (`docker context use`).
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { exec, theme, run, notify, window, checking } from "herdr";
 
 const POLL_MS = 4000;
+const STATS_MS = 10000;
+// An exit within this long of our own stop/restart is expected, not a crash.
+const EXPECTED_EXIT_MS = 30000;
+const CONFIRM_MS = 3000;
 const NO_PROJECT = "\u0000standalone";
+const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 // docker's State → a theme status color.
 const STATE_COLOR = {
@@ -35,7 +40,8 @@ function parsePorts(text) {
   for (const m of (text ?? "").matchAll(/:(\d+)->(\d+)\/(tcp|udp)/g)) {
     const tcp = m[3] === "tcp";
     const label = tcp ? `${m[1]}→${m[2]}` : `${m[1]}→${m[2]}/udp`;
-    if (!seen.has(label)) seen.set(label, { host: m[1], label, tcp });
+    const tls = m[2] === "443" || m[2] === "8443";
+    if (!seen.has(label)) seen.set(label, { host: m[1], label, tcp, tls });
   }
   return [...seen.values()];
 }
@@ -44,6 +50,11 @@ function parsePorts(text) {
 function parseHealth(status) {
   const m = /\((healthy|unhealthy|health: starting)\)/.exec(status ?? "");
   return m ? (m[1] === "health: starting" ? "starting" : m[1]) : null;
+}
+
+// "Exited (137) 3 seconds ago" → "137"
+function exitCode(status) {
+  return /Exited \((\d+)\)/.exec(status ?? "")?.[1] ?? null;
 }
 
 // Dot color: health overrides plain "running" when a healthcheck exists.
@@ -74,92 +85,219 @@ function parse(stdout) {
     });
 }
 
+// `docker stats` lines → { [name]: "0.4% · 12.3MiB" }
+function parseStats(stdout) {
+  const stats = {};
+  for (const line of stdout.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const s = JSON.parse(line);
+      const mem = (s.MemUsage ?? "").split(" / ")[0];
+      stats[s.Name] = [s.CPUPerc, mem].filter(Boolean).join(" · ");
+    } catch {
+      // a half-written line; the next poll will have it
+    }
+  }
+  return stats;
+}
+
+function loadJSON(key, fallback) {
+  try {
+    return JSON.parse(localStorage.getItem(key) ?? "null") ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function errText(r, e) {
+  return e ? String(e?.message ?? e) : r.stderr.trim() || `exited with ${r.code}`;
+}
+
 export default class Containers extends View {
   init(_props, cx) {
     this.containers = [];
+    this.stats = {};
+    this.context = null;
     this.error = null;
     this.loaded = false;
     this.loading = false;
-    this.showStopped = true;
-    this.collapsed = {};
+    this.again = false;
+    this.statsLoading = false;
+    this.statsLoaded = false;
+    this.showStopped = loadJSON("containers.showStopped", true);
+    this.collapsed = loadJSON("containers.collapsed", {});
     this.busy = {};
-    this.hovered = null;
     this.busyProject = {};
+    this.expectedExit = {};
+    this.confirm = null;
+    this.hovered = null;
     this.hoveredGroup = null;
+    this.query = "";
+    this.filter = InputState.new({ placeholder: "Filter by name, image or project" });
+    this.filter.on("change", (_e, cx) => { this.query = this.filter.value().trim().toLowerCase(); cx.notify(); });
     if (checking()) return;
     cx.timer.every(POLL_MS, (cx) => {
       if (window()?.visible === false) return;
       this.refresh(cx);
     });
+    cx.timer.every(STATS_MS, (cx) => {
+      if (window()?.visible === false) return;
+      this.refreshStats(cx);
+    });
     this.refresh(cx);
+    this.refreshContext(cx);
   }
 
-  refresh(cx) {
-    if (this.loading) return;
+  // A poll skips if one is already in flight; `force` (after an action or the
+  // refresh button) queues one more run instead, so results never overlap.
+  refresh(cx, force = false) {
+    if (this.loading) {
+      if (force) this.again = true;
+      return;
+    }
     this.loading = true;
     cx.spawn(async (cx) => {
       try {
         const r = await exec("docker", ["ps", "-a", "--no-trunc", "--format", "{{json .}}"], { timeout: 10000 });
         if (r.code === 0) {
-          this.containers = parse(r.stdout);
+          const next = parse(r.stdout);
+          if (this.loaded && !this.error) this.reportExits(next);
+          this.containers = next;
           this.error = null;
+          if (!this.statsLoaded) this.refreshStats(cx);
         } else {
-          this.error = r.stderr.trim() || `docker exited with ${r.code}`;
+          this.error = errText(r);
         }
       } catch (e) {
-        this.error = String(e?.message ?? e);
+        this.error = errText(null, e);
       }
       this.loaded = true;
       this.loading = false;
+      if (this.again) {
+        this.again = false;
+        this.refresh(cx);
+      }
       cx.notify();
     });
   }
 
-  act(c, verb, cx) {
-    if (this.busy[c.id]) return;
-    this.busy[c.id] = verb;
-    cx.notify();
+  refreshStats(cx) {
+    if (this.statsLoading || !this.containers.some((c) => c.state === "running")) return;
+    this.statsLoading = true;
     cx.spawn(async (cx) => {
       try {
-        const r = await exec("docker", [verb, c.id], { timeout: 120000 });
-        if (r.code !== 0) {
-          notify({ title: `docker ${verb} ${c.name} failed`, body: r.stderr.trim(), level: "error" });
+        const r = await exec("docker", ["stats", "--no-stream", "--format", "{{json .}}"], { timeout: 15000 });
+        if (r.code === 0) {
+          this.stats = parseStats(r.stdout);
+          this.statsLoaded = true;
         }
-      } catch (e) {
-        notify({ title: `docker ${verb} ${c.name} failed`, body: String(e?.message ?? e), level: "error" });
+      } catch {
+        // stats are decoration; the main poll reports docker being unreachable
       }
-      delete this.busy[c.id];
-      this.loading = false;
-      this.refresh(cx);
+      this.statsLoading = false;
+      cx.notify();
     });
+  }
+
+  refreshContext(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("docker", ["context", "show"], { timeout: 5000 });
+        this.context = r.code === 0 ? r.stdout.trim() || null : null;
+      } catch {
+        this.context = null;
+      }
+      cx.notify();
+    });
+  }
+
+  // Notify when a running container exits without us having asked it to.
+  reportExits(next) {
+    const before = new Map(this.containers.map((c) => [c.id, c.state]));
+    const now = Date.now();
+    for (const c of next) {
+      if (before.get(c.id) !== "running" || (c.state !== "exited" && c.state !== "dead")) continue;
+      if (now - (this.expectedExit[c.id] ?? 0) < EXPECTED_EXIT_MS) continue;
+      const code = exitCode(c.status);
+      notify({
+        title: `${c.service ?? c.name} exited${code ? ` (${code})` : ""}`,
+        body: c.project === NO_PROJECT ? c.image : `${c.project} · ${c.image}`,
+        level: code === "0" ? "info" : "warning",
+        action: { name: "tab.new", args: this.logsTab(c) },
+      });
+    }
+    for (const id of Object.keys(this.expectedExit)) {
+      if (now - this.expectedExit[id] >= EXPECTED_EXIT_MS) delete this.expectedExit[id];
+    }
+  }
+
+  expectExit(containers) {
+    const now = Date.now();
+    for (const c of containers) this.expectedExit[c.id] = now;
+  }
+
+  // Runs a docker command, marking `busyMap[key]` for the spinner meanwhile.
+  runDocker(busyMap, key, verb, args, what, cx) {
+    if (busyMap[key]) return;
+    busyMap[key] = verb;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let r = null;
+      let err = null;
+      try {
+        r = await exec("docker", args, { timeout: 300000 });
+      } catch (e) {
+        err = e;
+      }
+      if (err || r.code !== 0) {
+        notify({ title: `${verb} ${what} failed`, body: errText(r, err), level: "error" });
+      }
+      delete busyMap[key];
+      this.refresh(cx, true);
+      this.refreshStats(cx);
+    });
+  }
+
+  act(c, verb, cx) {
+    if (verb === "stop" || verb === "restart") this.expectExit([c]);
+    this.runDocker(this.busy, c.id, verb, [verb, c.id], c.name, cx);
   }
 
   // docker compose v2 finds a project's containers by label, so no compose file is needed.
   actProject(project, verb, cx) {
-    if (this.busyProject[project]) return;
-    this.busyProject[project] = verb;
-    cx.notify();
-    cx.spawn(async (cx) => {
-      try {
-        const r = await exec("docker", ["compose", "-p", project, verb], { timeout: 300000 });
-        if (r.code !== 0) {
-          notify({ title: `docker compose ${verb} ${project} failed`, body: r.stderr.trim(), level: "error" });
-        }
-      } catch (e) {
-        notify({ title: `docker compose ${verb} ${project} failed`, body: String(e?.message ?? e), level: "error" });
+    if (verb === "stop" || verb === "restart") this.expectExit(this.containers.filter((c) => c.project === project));
+    const args = verb === "rm" ? ["compose", "-p", project, "rm", "-f"] : ["compose", "-p", project, verb];
+    this.runDocker(this.busyProject, project, verb, args, project, cx);
+  }
+
+  // A destructive button asks once: the first click arms it, a second within
+  // CONFIRM_MS runs it.
+  confirmed(key, cx) {
+    if (this.confirm === key) {
+      this.confirm = null;
+      return true;
+    }
+    this.confirm = key;
+    cx.timer.after(CONFIRM_MS, (cx) => {
+      if (this.confirm === key) {
+        this.confirm = null;
+        cx.notify();
       }
-      delete this.busyProject[project];
-      this.loading = false;
-      this.refresh(cx);
     });
+    cx.notify();
+    return false;
+  }
+
+  logsTab(c) {
+    return { name: `logs: ${c.name}`, argv: ["docker", "logs", "-f", "--tail", "300", c.id] };
+  }
+
+  openLogs(c) {
+    run("tab.new", this.logsTab(c));
   }
 
   openProjectLogs(project) {
     run("tab.new", { name: `logs: ${project}`, argv: ["docker", "compose", "-p", project, "logs", "-f", "--tail", "100"] });
-  }
-
-  openLogs(c) {
-    run("tab.new", { name: `logs: ${c.name}`, argv: ["docker", "logs", "-f", "--tail", "300", c.id] });
   }
 
   openShell(c) {
@@ -168,8 +306,31 @@ export default class Containers extends View {
     run("tab.new", { name: `shell: ${c.name}`, argv: ["docker", "exec", "-it", c.id, "sh", "-c", script] });
   }
 
+  openInspect(c) {
+    run("tab.new", { name: `inspect: ${c.name}`, argv: ["sh", "-c", 'docker inspect "$1" | ${PAGER:-less}', "sh", c.id] });
+  }
+
+  setShowStopped(value, cx) {
+    this.showStopped = value;
+    localStorage.setItem("containers.showStopped", JSON.stringify(value));
+    cx.notify();
+  }
+
+  toggleGroup(name, cx) {
+    if (this.collapsed[name]) delete this.collapsed[name];
+    else this.collapsed[name] = true;
+    localStorage.setItem("containers.collapsed", JSON.stringify(this.collapsed));
+    cx.notify();
+  }
+
+  matches(c) {
+    if (!this.query) return true;
+    const project = c.project === NO_PROJECT ? "" : c.project;
+    return [c.name, c.service, c.image, project].some((s) => s && s.toLowerCase().includes(this.query));
+  }
+
   groups() {
-    const list = this.showStopped ? this.containers : this.containers.filter((c) => c.state === "running");
+    const list = this.containers.filter((c) => (this.showStopped || c.state === "running") && this.matches(c));
     const byProject = new Map();
     for (const c of list) {
       if (!byProject.has(c.project)) byProject.set(c.project, []);
@@ -183,12 +344,38 @@ export default class Containers extends View {
     }));
   }
 
-  button(t, id, label, tip, onClick) {
-    return div().id(id).flex_none().px(5).py(1).rounded(4).text_size(11).text_color(t.muted)
-      .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+  button(t, id, label, tip, onClick, color) {
+    return div().id(id).flex_none().px(5).py(1).rounded(4).text_size(11).text_color(color ?? t.muted)
+      .cursor_pointer().hover((s) => s.bg(t.hover).text_color(color ?? t.foreground))
       .tooltip(tip)
       .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); })
       .child(label);
+  }
+
+  spinner(t, verb) {
+    return h_flex().flex_none().gap(4).text_size(11).font_normal().text_color(t.working)
+      .child(div().frames(SPINNER, 90))
+      .child(`${verb}…`);
+  }
+
+  rowActions(t, c) {
+    const running = c.state === "running";
+    const paused = c.state === "paused";
+    const rmKey = `rm-${c.id}`;
+    const armed = this.confirm === rmKey;
+    return h_flex().flex_none().gap(2).items_center()
+      .when(running, (el) => el
+        .child(this.button(t, `stop-${c.id}`, "■", "Stop", (cx) => this.act(c, "stop", cx)))
+        .child(this.button(t, `pause-${c.id}`, "⏸", "Pause", (cx) => this.act(c, "pause", cx))))
+      .when(paused, (el) => el.child(this.button(t, `unpause-${c.id}`, "▶", "Unpause", (cx) => this.act(c, "unpause", cx))))
+      .when(!running && !paused, (el) => el.child(this.button(t, `start-${c.id}`, "▶", "Start", (cx) => this.act(c, "start", cx))))
+      .child(this.button(t, `restart-${c.id}`, "↻", "Restart", (cx) => this.act(c, "restart", cx)))
+      .when(!running && !paused, (el) => el.child(this.button(t, rmKey, armed ? "rm?" : "rm",
+        armed ? "Click again to remove" : "Remove this container",
+        (cx) => { if (this.confirmed(rmKey, cx)) this.act(c, "rm", cx); }, armed ? t.blocked : null)))
+      .child(this.button(t, `logs-${c.id}`, "logs", "Follow logs in a new tab", () => this.openLogs(c)))
+      .when(running, (el) => el.child(this.button(t, `sh-${c.id}`, "sh", "Open a shell in a new tab", () => this.openShell(c))))
+      .child(this.button(t, `inspect-${c.id}`, "i", "Inspect in a new tab", () => this.openInspect(c)));
   }
 
   row(t, c) {
@@ -196,26 +383,25 @@ export default class Containers extends View {
     const busy = this.busy[c.id];
     const hovered = this.hovered === c.id;
     const label = c.service ?? c.name;
-    const actions = h_flex().flex_none().gap(2).items_center()
-      .child(running
-        ? this.button(t, `stop-${c.id}`, "■", "Stop", (cx) => this.act(c, "stop", cx))
-        : this.button(t, `start-${c.id}`, "▶", "Start", (cx) => this.act(c, "start", cx)))
-      .child(this.button(t, `restart-${c.id}`, "↻", "Restart", (cx) => this.act(c, "restart", cx)))
-      .child(this.button(t, `logs-${c.id}`, "logs", "Follow logs in a new tab", () => this.openLogs(c)))
-      .when(running, (el) => el.child(this.button(t, `sh-${c.id}`, "sh", "Open a shell in a new tab", () => this.openShell(c))));
+    const stats = running ? this.stats[c.name] : null;
 
     return v_flex().id(`row-${c.id}`).px(10).py(5).gap(1).rounded(6)
       .hover((s) => s.bg(t.hover))
-      .on_hover((h, cx) => { this.hovered = h ? c.id : (this.hovered === c.id ? null : this.hovered); cx.notify(); })
+      .on_hover((h, cx) => {
+        this.hovered = h ? c.id : (this.hovered === c.id ? null : this.hovered);
+        if (!h && this.confirm === `rm-${c.id}`) this.confirm = null;
+        cx.notify();
+      })
       .on_click(() => this.openLogs(c))
       .child(h_flex().gap(8).items_center()
         .child(busy
-          ? div().flex_none().w(8).text_size(10).text_color(t.working).frames(["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], 90)
+          ? div().flex_none().w(8).text_size(10).text_color(t.working).frames(SPINNER, 90)
           : div().id(`dot-${c.id}`).flex_none().size(8).rounded(4).bg(t[dotColor(c)])
             .tooltip(c.health ? `${c.state}, ${c.health}` : c.state))
         .child(div().flex_1().min_w(0).truncate().text_size(12.5)
           .text_color(running ? t.foreground : t.muted).tooltip(c.name).child(label))
-        .when(hovered && !busy, (el) => el.child(actions))
+        .when(hovered && !busy, (el) => el.child(this.rowActions(t, c)))
+        .when(!hovered && !busy && Boolean(stats), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(stats)))
         .when(Boolean(busy), (el) => el.child(div().flex_none().text_size(11).text_color(t.working).child(`${busy}…`))))
       .child(h_flex().pl(16).gap(8).text_size(11).text_color(t.dim)
         .child(div().flex_1().min_w(0).truncate().tooltip(c.image).child(c.status))
@@ -226,35 +412,47 @@ export default class Containers extends View {
   portLink(t, c, p) {
     const el = div().id(`port-${c.id}-${p.label}`).child(p.label);
     if (!p.tcp) return el;
-    const url = `http://localhost:${p.host}`;
+    const url = `${p.tls ? "https" : "http"}://localhost:${p.host}`;
     return el.cursor_pointer().hover((s) => s.text_color(t.foreground).underline())
       .tooltip(`Open ${url}`)
       .on_click((_e, cx) => { cx.stop_propagation(); cx.open_url(url); });
   }
 
+  groupActions(t, g, up) {
+    const stopped = g.items.filter((c) => c.state === "exited" || c.state === "created" || c.state === "dead").length;
+    const rmKey = `grm-${g.name}`;
+    const armed = this.confirm === rmKey;
+    return h_flex().flex_none().gap(2).items_center().font_normal()
+      .when(up > 0, (el) => el.child(this.button(t, `gstop-${g.name}`, "■", "Stop project", (cx) => this.actProject(g.name, "stop", cx))))
+      .when(up < g.items.length, (el) => el.child(this.button(t, `gstart-${g.name}`, "▶", "Start project", (cx) => this.actProject(g.name, "start", cx))))
+      .child(this.button(t, `grestart-${g.name}`, "↻", "Restart project", (cx) => this.actProject(g.name, "restart", cx)))
+      .when(stopped > 0, (el) => el.child(this.button(t, rmKey, armed ? "rm?" : "rm",
+        armed ? `Click again to remove ${stopped} stopped` : "Remove the project's stopped containers",
+        (cx) => { if (this.confirmed(rmKey, cx)) this.actProject(g.name, "rm", cx); }, armed ? t.blocked : null)))
+      .child(this.button(t, `glogs-${g.name}`, "logs", "Follow project logs in a new tab", () => this.openProjectLogs(g.name)));
+  }
+
   group(t, g) {
-    const closed = this.collapsed[g.name];
+    // While filtering, show every match even in a collapsed group.
+    const closed = this.collapsed[g.name] && !this.query;
     const up = g.items.filter((c) => c.state === "running").length;
     const compose = g.name !== NO_PROJECT;
     const title = compose ? g.name : "standalone";
     const busy = this.busyProject[g.name];
     const showActions = compose && !busy && this.hoveredGroup === g.name;
-    const actions = h_flex().flex_none().gap(2).items_center().font_normal()
-      .when(up > 0, (el) => el.child(this.button(t, `gstop-${g.name}`, "■", "Stop project", (cx) => this.actProject(g.name, "stop", cx))))
-      .when(up < g.items.length, (el) => el.child(this.button(t, `gstart-${g.name}`, "▶", "Start project", (cx) => this.actProject(g.name, "start", cx))))
-      .child(this.button(t, `grestart-${g.name}`, "↻", "Restart project", (cx) => this.actProject(g.name, "restart", cx)))
-      .child(this.button(t, `glogs-${g.name}`, "logs", "Follow project logs in a new tab", () => this.openProjectLogs(g.name)));
     return v_flex().gap(1)
       .child(h_flex().id(`g-${g.name}`).px(8).py(4).gap(6).items_center().rounded(4).cursor_pointer()
         .text_size(11).font_semibold().text_color(t.muted).hover((s) => s.text_color(t.foreground))
-        .on_hover((h, cx) => { this.hoveredGroup = h ? g.name : (this.hoveredGroup === g.name ? null : this.hoveredGroup); cx.notify(); })
-        .on_click((_e, cx) => { this.collapsed[g.name] = !closed; cx.notify(); })
+        .on_hover((h, cx) => {
+          this.hoveredGroup = h ? g.name : (this.hoveredGroup === g.name ? null : this.hoveredGroup);
+          if (!h && this.confirm === `grm-${g.name}`) this.confirm = null;
+          cx.notify();
+        })
+        .on_click((_e, cx) => this.toggleGroup(g.name, cx))
         .child(div().flex_none().w(10).child(closed ? "▸" : "▾"))
         .child(div().flex_1().min_w(0).truncate().child(title))
-        .when(showActions, (el) => el.child(actions))
-        .when(Boolean(busy), (el) => el.child(h_flex().flex_none().gap(4).font_normal().text_color(t.working)
-          .child(div().frames(["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], 90))
-          .child(`${busy}…`)))
+        .when(showActions, (el) => el.child(this.groupActions(t, g, up)))
+        .when(Boolean(busy), (el) => el.child(this.spinner(t, busy)))
         .when(!showActions && !busy, (el) => el.child(div().flex_none().text_color(t.dim).font_normal().child(`${up}/${g.items.length}`))))
       .when(!closed, (el) => el.children(g.items.map((c) => this.row(t, c))));
   }
@@ -271,8 +469,9 @@ export default class Containers extends View {
     if (!this.loaded) return div().p(12).text_size(12).text_color(t.dim).child("Loading…");
     const groups = this.groups();
     if (groups.length === 0) {
-      return div().p(12).text_size(12).text_color(t.dim)
-        .child(this.containers.length ? "No running containers" : "No containers");
+      const why = this.query ? "No matching containers"
+        : this.containers.length ? "No running containers" : "No containers";
+      return div().p(12).text_size(12).text_color(t.dim).child(why);
     }
     return v_flex().gap(8).children(groups.map((g) => this.group(t, g)));
   }
@@ -280,15 +479,25 @@ export default class Containers extends View {
   render(cx) {
     const t = theme();
     const running = this.containers.filter((c) => c.state === "running").length;
+    const context = this.context && this.context !== "default" ? this.context : null;
     return v_flex().id("root").size_full().bg(t.chrome).text_color(t.foreground)
       .child(h_flex().flex_none().h(34).px(12).gap(8).items_center().border_b(1).border_color(t.border)
-        .child(div().font_semibold().text_size(12.5).child("Containers"))
-        .child(div().text_size(11).text_color(t.dim).child(this.loaded && !this.error ? `${running} running` : ""))
-        .child(div().flex_1())
+        .child(div().flex_none().font_semibold().text_size(12.5).child("Containers"))
+        .child(div().flex_none().text_size(11).text_color(t.dim).child(this.loaded && !this.error ? `${running} running` : ""))
+        .child(div().flex_1().min_w(0))
+        .when(Boolean(context), (el) => el.child(div().id("context").flex_shrink(1).min_w(0).truncate().text_size(11)
+          .text_color(t.working).tooltip(`docker context: ${context}`).child(context)))
         .child(this.button(t, "toggle-stopped", this.showStopped ? "all" : "running",
           this.showStopped ? "Showing all containers: click to show only running" : "Showing running only: click to show all",
-          (cx) => { this.showStopped = !this.showStopped; cx.notify(); }))
-        .child(this.button(t, "refresh", "↻", "Refresh now", (cx) => { this.loading = false; this.refresh(cx); })))
+          (cx) => this.setShowStopped(!this.showStopped, cx)))
+        .child(this.button(t, "refresh", "↻", "Refresh now", (cx) => {
+          this.refresh(cx, true);
+          this.refreshStats(cx);
+          this.refreshContext(cx);
+        })))
+      .child(div().flex_none().px(8).pt(6)
+        .child(Input.new(this.filter).h(26).px(8).rounded(5).border_1().border_color(t.border)
+          .text_size(11.5).text_color(t.foreground)))
       .child(div().id("list").flex_1().min_h(0).overflow_y_scrollbar().p(6).child(this.body(t)));
   }
 }

@@ -24,7 +24,10 @@ A [Herdr](https://herdr.dev) mod: a right-docked side panel listing Docker conta
 ## Architecture notes
 
 - Data: polls `docker ps -a --no-trunc --format '{{json .}}'` every 4 s (skipped while the Herdr window is hidden) and parses one JSON object per line. Compose grouping comes from the `com.docker.compose.project`/`.service` labels; containers without a project go into a sentinel `NO_PROJECT` group sorted last and shown as "standalone".
-- `this.loading` guards against overlapping refreshes; actions and the manual refresh button reset it to force an immediate refresh.
+- `this.loading` guards against overlapping refreshes: a timer poll skips while one is in flight; `refresh(cx, true)` (actions, refresh button) sets `this.again` to queue exactly one more run.
+- `docker stats --no-stream` runs on its own 10 s poll (keyed by container name); `docker context show` only at init and on manual refresh.
+- Exit notifications compare consecutive polls; our own stop/restart marks `expectedExit` so it isn't reported.
+- UI state (all/running toggle, collapsed groups) persists in `localStorage`.
 - Actions (`act`) shell out to `docker <verb> <id>`, track per-container `busy` state for the spinner, and report failures via `notify`.
 - Logs and shell open as new Herdr tabs via `run("tab.new", { argv })`; the shell runs `sh -c` that prefers bash if the image has it.
 - Uses whatever the current docker context is; no host/socket configuration.
