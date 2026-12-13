@@ -1,0 +1,8 @@
+{
+  "place": "right",
+  "size": 320,
+  "focusable": true,
+  "palette": [
+    { "title": "Docker containers", "command": "mod.open", "args": { "name": "container-corral" }, "words": "docker compose corral" }
+  ]
+}

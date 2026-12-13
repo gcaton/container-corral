@@ -1,6 +1,6 @@
-# herdr containers mod
+# Container Corral
 
-A [Herdr](https://herdr.dev) side panel that lists Docker containers live, grouped by compose project.
+A [Herdr](https://herdr.dev) side panel that lists your Docker containers live, grouped by compose project.
 
 ![Containers panel](preview.png)
 
@@ -20,12 +20,12 @@ With the panel focused: `/` filter, `↓`/`j` and `↑`/`k` move, `enter` logs, 
 
 ## Install
 
-Ask Herdr's agent to add it (with this repo's link, or `herdr.dev/mods/gcaton/herdr-container-mod`), or copy the folder yourself:
+Ask Herdr's agent to add it (with this repo's link, or `herdr.dev/mods/gcaton/container-corral`), or copy the folder yourself:
 
 ```sh
-git clone https://github.com/gcaton/herdr-container-mod
-cp -r herdr-container-mod/mods/containers ~/.config/herdr-app/mods/
-herdr-app check ~/.config/herdr-app/mods/containers
+git clone https://github.com/gcaton/container-corral
+cp -r container-corral/mods/container-corral ~/.config/herdr-app/mods/
+herdr-app check ~/.config/herdr-app/mods/container-corral
 ```
 
 Herdr docks it on the right the first time it sees the folder. It's also in the command palette as **Docker containers**.
@@ -42,7 +42,7 @@ It runs `docker` commands (listing, stats, events, disk usage, and the actions y
 ./install.sh
 ```
 
-This copies `mods/containers/` to `~/.config/herdr-app/mods/containers` and runs `herdr-app check`. Re-run it after every edit: Herdr hot-reloads the copy, but it doesn't watch a symlinked folder.
+This copies `mods/container-corral/` to `~/.config/herdr-app/mods/container-corral` and runs `herdr-app check`. Re-run it after every edit: Herdr hot-reloads the copy, but it doesn't watch a symlinked folder.
 
 `RECIPE.md` describes the mod for an agent to rebuild it from scratch; keep it in step with the code, and retake `preview.png` when the look changes.
 
@@ -61,3 +61,5 @@ CI runs the same check (`scripts/check-commit-msg.sh`) on every push, and on PR 
 ## License
 
 MIT, see [LICENSE](LICENSE).
+
+Docker and the Docker logo are trademarks or registered trademarks of Docker, Inc. in the United States and/or other countries. This project is not affiliated with or endorsed by Docker, Inc.

@@ -1,8 +1,8 @@
-# Containers
+# Container Corral
 
 A panel docked on the right that lists this machine's Docker containers live, grouped by compose project. Each row shows a coloured status dot, the service name, uptime or exit status, CPU and memory, and published ports you can click. Hovering a row or project shows buttons to stop, start, restart, remove, follow logs or open a shell, and notifications report containers that crash, keep crashing or turn unhealthy.
 
-![Containers](preview.png)
+![Container Corral](preview.png)
 
 ## What you see
 
@@ -52,7 +52,7 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
 
 ## Built from
 
-- One view class in `mods/containers/main.js`. `mod.json`: `place: right`, `size: 320`, `focusable: true`, and a palette entry "Docker containers" (`mod.open`).
+- One view class in `mods/container-corral/main.js`. `mod.json`: `place: right`, `size: 320`, `focusable: true`, and a palette entry "Docker containers" (`mod.open`).
 - Imports:
   - `gpui-kit`: `View`, `div`
   - `gpui-base`: `v_flex`, `h_flex`, `InputState`, `Input`
@@ -91,4 +91,4 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
 - `-p 8000-8002:8000-8002` shows as `8000-8002→8000-8002`; clicking a port opens the browser.
 - On a compose project whose files exist here, ⋯ → `up` opens a tab running `docker compose … up -d` that stays open until Enter.
 - `/`, typing, `enter`, `j`/`k`, `enter` open the logs of the selected row.
-- `herdr-app check mods/containers` passes.
+- `herdr-app check mods/container-corral` passes.

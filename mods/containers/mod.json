@@ -1,8 +1,0 @@
-{
-  "place": "right",
-  "size": 320,
-  "focusable": true,
-  "palette": [
-    { "title": "Docker containers", "command": "mod.open", "args": { "name": "containers" }, "words": "docker compose" }
-  ]
-}

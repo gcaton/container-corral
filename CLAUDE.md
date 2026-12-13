@@ -4,20 +4,20 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A [Herdr](https://herdr.dev) mod: a right-docked side panel listing Docker containers grouped by compose project, with stop/start/restart, logs and shell actions. The whole mod is `mods/containers/main.js` (one view class) plus `mods/containers/mod.json` (dock placement, size, `focusable`, command-palette entry). No build step, no package manager, no tests.
+Container Corral, a [Herdr](https://herdr.dev) mod (`container-corral`): a right-docked side panel listing Docker containers grouped by compose project, with stop/start/restart, logs and shell actions. The whole mod is `mods/container-corral/main.js` (one view class) plus `mods/container-corral/mod.json` (dock placement, size, `focusable`, command-palette entry). No build step, no package manager, no tests.
 
 Shared as a Herdr mod (herdr.dev/mods): the repo is laid out like Herdr's home (`mods/<name>/`), with `RECIPE.md` (a brief another agent rebuilds the mod from, sections fixed by Herdr's AGENTS.md: What you see, How it behaves, Built from, Watch out, Done when) and `preview.png` at the root, and the GitHub topic `herdr-mod`. Behaviour changes should update `RECIPE.md` and the README; look changes need a new `preview.png` (taken from a copy of the mod filtered to demo containers, so no real container names show).
 
 ## Commands
 
-- `./install.sh` — copies `mods/containers/main.js` and `mod.json` into `${HERDR_APP_HOME:-~/.config/herdr-app}/mods/containers` and runs `herdr-app check` on it. Re-run after every edit; Herdr hot-reloads the copied folder but does not watch a symlink (the script removes one if present).
+- `./install.sh` — copies `mods/container-corral/main.js` and `mod.json` into `${HERDR_APP_HOME:-~/.config/herdr-app}/mods/container-corral` and runs `herdr-app check` on it. Re-run after every edit; Herdr hot-reloads the copied folder but does not watch a symlink (the script removes one if present).
 - `herdr-app check <dir>` — validates the mod; this is the closest thing to a test. Inside `init`, `checking()` returns true during a check, so the mod skips polling/exec then.
 - `git config core.hooksPath .githooks` — enables the local commit-msg hook.
 - `scripts/check-commit-msg.sh <file>` (or message on stdin) — the Conventional Commits check used by the hook and by CI (every pushed commit and PR titles).
 
 ## Runtime / API
 
-- `mods/containers/main.js` is an ES module run by Herdr's GPUI-based JS runtime, not Node or a browser. Imports come from `gpui-kit` (`View`, `div`), `gpui-base` (`v_flex`, `h_flex`) and `herdr` (`exec`, `theme`, `run`, `notify`, `window`, `checking`, `readTextFile`, `nextCommand`).
+- `mods/container-corral/main.js` is an ES module run by Herdr's GPUI-based JS runtime, not Node or a browser. Imports come from `gpui-kit` (`View`, `div`), `gpui-base` (`v_flex`, `h_flex`) and `herdr` (`exec`, `theme`, `run`, `notify`, `window`, `checking`, `readTextFile`, `nextCommand`).
 - `gpui-kit.d.ts` and `jsconfig.json` at the repo root are written by Herdr (gitignored) and describe that API — consult `gpui-kit.d.ts` for available element methods and `herdr` functions rather than guessing. `strictNullChecks` is off intentionally because view state is assigned in `init`, not a constructor.
 - View lifecycle: `init(props, cx)` sets state; `render(cx)` builds the element tree with a chained builder API (`.child`, `.when`, `.hover`, `.on_click`, …); mutate fields then call `cx.notify()` to re-render; async work goes through `cx.spawn(async (cx) => …)`; timers via `cx.timer.every`.
 - Interactive elements need a stable `.id(...)` (rows/buttons use container-id-based ids).
