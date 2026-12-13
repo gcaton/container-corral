@@ -1,0 +1,85 @@
+// Stand-ins for the modules Herdr's runtime provides (gpui-kit, gpui-base,
+// herdr), so main.js can run under Node. Elements record what tests need:
+// their text, tooltip and handlers, by id.
+
+const store = new Map();
+
+export const state = {
+  els: new Map(), // id → { tip, click, hover }
+  texts: [], // every string child, in render order
+  notes: [], // notify() calls
+  runs: [], // run() calls
+  execs: [], // exec() calls
+  exec: () => ({ code: 0, stdout: "", stderr: "" }),
+  files: new Set(), // paths readTextFile finds
+};
+
+export function reset() {
+  store.clear();
+  state.els.clear();
+  state.texts.length = 0;
+  state.notes.length = 0;
+  state.runs.length = 0;
+  state.execs.length = 0;
+  state.exec = () => ({ code: 0, stdout: "", stderr: "" });
+  state.files.clear();
+}
+
+function element() {
+  const own = {};
+  const el = new Proxy(function () {}, {
+    get(_t, key) {
+      switch (key) {
+        case "when": return (cond, f) => (cond ? f(el) : el);
+        case "hover": return (f) => (f(el), el);
+        case "id": return (id) => { state.els.set(id, own); return el; };
+        case "child": return (x) => { if (typeof x === "string") state.texts.push(x); return el; };
+        case "tooltip": return (tip) => { own.tip = tip; return el; };
+        case "on_click": return (h) => { own.click = h; return el; };
+        case "on_hover": return (h) => { own.hover = h; return el; };
+        case "then": return undefined; // not a promise
+        default: return () => el;
+      }
+    },
+  });
+  return el;
+}
+
+export class View {}
+export const div = element;
+export const v_flex = element;
+export const h_flex = element;
+export const Input = { new: element };
+export const InputState = {
+  new: () => {
+    let value = "";
+    const handlers = {};
+    return {
+      focused: false,
+      on(event, h) { handlers[event] = h; return true; },
+      value: () => value,
+      set_value(v) { value = v; },
+      focus() { this.focused = true; },
+      blur() { this.focused = false; },
+      emit(event, cx) { handlers[event]?.({}, cx); },
+    };
+  },
+};
+
+export const exec = async (cmd, args, opts) => {
+  state.execs.push([cmd, ...args]);
+  return state.exec(cmd, args, opts);
+};
+export const theme = () => new Proxy({}, { get: (_t, k) => String(k) });
+export const run = (name, args) => { state.runs.push({ name, args }); return null; };
+export const notify = (n) => { state.notes.push(n); return String(state.notes.length); };
+export const window = () => null;
+// true keeps init from starting timers, polls and the nextCommand loop.
+export const checking = () => true;
+export const readTextFile = async (path) => (state.files.has(path) ? "x" : null);
+export const nextCommand = () => new Promise(() => {});
+
+globalThis.localStorage = {
+  getItem: (k) => (store.has(k) ? store.get(k) : null),
+  setItem: (k, v) => store.set(k, String(v)),
+};

@@ -32,6 +32,8 @@ Herdr docks it on the right the first time it sees the folder. It's also in the 
 
 Needs `docker` with compose v2 on PATH. It uses whatever the current docker context is.
 
+Tested on Linux with herdr-app 0.1.21. The shell, inspect and compose tabs run `sh` (inspect pipes into `$PAGER`, else `less`), so Windows isn't supported. macOS should work but hasn't been tried. Podman mostly works through its `docker` shim.
+
 ### What it runs
 
 It runs `docker` commands (listing, stats, events, disk usage, and the actions you click), opens tabs running `docker logs`/`exec`/`inspect`/`compose`, and opens port URLs in your browser. It reads the compose files named in your containers' labels only to check they exist on this machine. It makes no network requests of its own and sends nothing anywhere.
@@ -43,6 +45,8 @@ It runs `docker` commands (listing, stats, events, disk usage, and the actions y
 ```
 
 This copies `mods/container-corral/` to `~/.config/herdr-app/mods/container-corral` and runs `herdr-app check`. Re-run it after every edit: Herdr hot-reloads the copy, but it doesn't watch a symlinked folder.
+
+Tests: `node --test 'tests/*.test.mjs'` (Node 22 or later). They run `main.js` against stand-ins for Herdr's modules, so also run `./install.sh` to check it in Herdr itself.
 
 `RECIPE.md` describes the mod for an agent to rebuild it from scratch; keep it in step with the code, and retake `preview.png` when the look changes.
 

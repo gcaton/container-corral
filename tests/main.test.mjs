@@ -1,0 +1,322 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { makeView, psLine, event, load, state } from "./helpers.mjs";
+
+const COMPOSE = (project, service, extra = "") =>
+  `com.docker.compose.project=${project},com.docker.compose.service=${service},` +
+  `com.docker.compose.project.working_dir=/w/${project},` +
+  `com.docker.compose.project.config_files=/w/${project}/a.yml,/w/${project}/b.yml,` +
+  `com.docker.compose.project.environment_file=/w/${project}/.env${extra}`;
+
+const titles = () => state.notes.map((n) => n.title);
+
+// ── docker ps parsing ─────────────────────────────────────────────────────────
+
+test("parses labels whose values contain commas", async () => {
+  const t = makeView();
+  await load(t, [psLine({ id: "a", labels: COMPOSE("shop", "api", ",com.docker.compose.depends_on=db:x:false,cache:x:false") })]);
+  const [c] = t.view.containers;
+  assert.equal(c.project, "shop");
+  assert.equal(c.service, "api");
+  assert.deepEqual(c.compose.files, ["/w/shop/a.yml", "/w/shop/b.yml"]);
+  assert.deepEqual(c.compose.envFiles, ["/w/shop/.env"]);
+});
+
+test("parses ports: ranges, bound address, udp, IPv6 duplicates, unpublished", async () => {
+  const t = makeView();
+  await load(t, [psLine({
+    id: "a",
+    ports: "0.0.0.0:8080->80/tcp, [::]:8080->80/tcp, 127.0.0.1:9000-9001->9000-9001/tcp, 0.0.0.0:53->53/udp, 3000/tcp, 0.0.0.0:8443->443/tcp",
+  })]);
+  const ports = t.view.containers[0].ports;
+  assert.deepEqual(ports.map((p) => p.label), ["8080→80", "9000-9001→9000-9001", "53→53/udp", "8443→443"]);
+  assert.equal(ports[1].ip, "127.0.0.1");
+  assert.equal(ports[3].tls, true);
+});
+
+test("reads exit code and health from the status", async () => {
+  const t = makeView();
+  await load(t, [
+    psLine({ id: "a", state: "exited", status: "Exited (137) 3 seconds ago" }),
+    psLine({ id: "b", status: "Up 2 minutes (unhealthy)" }),
+    psLine({ id: "c", status: "Up 2 minutes (health: starting)" }),
+  ]);
+  const [a, b, c] = t.view.containers;
+  assert.equal(a.code, "137");
+  assert.equal(b.health, "unhealthy");
+  assert.equal(c.health, "starting");
+});
+
+// ── port links ───────────────────────────────────────────────────────────────
+
+test("port links use localhost locally and the remote host on a remote context", () => {
+  const t = makeView();
+  const any = { ip: "0.0.0.0", host: "8080", tls: false };
+  const loop = { ip: "127.0.0.1", host: "5432", tls: false };
+  const tls = { ip: "", host: "8443", tls: true };
+  assert.equal(t.view.portUrl(any), "http://localhost:8080");
+  assert.equal(t.view.portUrl(loop), "http://localhost:5432");
+  assert.equal(t.view.portUrl(tls), "https://localhost:8443");
+  t.view.host = "box";
+  assert.equal(t.view.portUrl(any), "http://box:8080");
+  assert.equal(t.view.portUrl(loop), null);
+});
+
+// ── exit notifications from docker events ────────────────────────────────────
+
+test("a fast crash loop sends one 'keeps crashing' notification", () => {
+  const t = makeView();
+  const at = Date.now();
+  t.view.handleEvents([0, 1000, 2000, 3000].map((d) => event("die", "loop", { at: at + d, code: "1" })).join("\n"), t.cx);
+  t.fire();
+  assert.deepEqual(titles(), ["loop keeps crashing"]);
+});
+
+test("a slow crash loop is caught on its second exit, then muted", () => {
+  const t = makeView();
+  const at = Date.now();
+  t.view.handleEvents(event("die", "slow", { at, code: "1" }), t.cx);
+  t.fire();
+  t.view.handleEvents(event("die", "slow", { at: at + 30000, code: "1" }), t.cx);
+  t.fire();
+  t.view.handleEvents(event("die", "slow", { at: at + 60000, code: "1" }), t.cx);
+  t.fire();
+  assert.deepEqual(titles(), ["slow exited (1)", "slow keeps crashing"]);
+});
+
+test("requested stops are not reported, whichever event comes first", () => {
+  const t = makeView();
+  const at = Date.now();
+  t.view.handleEvents([event("stop", "a", { at }), event("die", "a", { at: at + 500, code: "137" })].join("\n"), t.cx);
+  t.view.handleEvents([event("die", "b", { at, code: "137" }), event("stop", "b", { at: at + 100 })].join("\n"), t.cx);
+  t.view.expectExit([{ id: "c-id" }]);
+  t.view.handleEvents(event("die", "c", { at, code: "143" }), t.cx);
+  t.fire();
+  assert.deepEqual(state.notes, []);
+});
+
+test("repeated event windows don't notify twice", () => {
+  const t = makeView();
+  const lines = event("die", "a", { code: "2" });
+  t.view.handleEvents(lines, t.cx);
+  t.view.handleEvents(lines, t.cx);
+  t.fire();
+  assert.deepEqual(titles(), ["a exited (2)"]);
+});
+
+test("exits are batched and grouped by project", () => {
+  const t = makeView();
+  const at = Date.now();
+  t.view.handleEvents([
+    event("die", "api", { at, code: "1", labels: { "com.docker.compose.project": "shop", "com.docker.compose.service": "api" } }),
+    event("die", "web", { at, code: "0" }),
+  ].join("\n"), t.cx);
+  t.fire();
+  assert.equal(state.notes.length, 1);
+  assert.equal(state.notes[0].title, "2 containers exited (1 with errors)");
+  assert.equal(state.notes[0].body, "shop: api\nstandalone: web");
+  assert.equal(state.notes[0].level, "warning");
+});
+
+test("a removed (--rm) container's notification has no logs action", () => {
+  const t = makeView();
+  t.view.handleEvents(event("die", "gone", { code: "3" }), t.cx);
+  t.fire();
+  assert.equal(state.notes[0].action, undefined);
+});
+
+test("an out-of-memory kill says so", () => {
+  const t = makeView();
+  const at = Date.now();
+  t.view.handleEvents([event("oom", "big", { at }), event("die", "big", { at: at + 10, code: "137" })].join("\n"), t.cx);
+  t.fire();
+  assert.deepEqual(titles(), ["big exited (137, out of memory)"]);
+});
+
+test("unhealthy notifies once per change", () => {
+  const t = makeView();
+  const at = Date.now();
+  t.view.handleEvents([
+    event("health_status: unhealthy", "h", { at }),
+    event("health_status: unhealthy", "h", { at: at + 2000 }),
+    event("health_status: healthy", "h", { at: at + 4000 }),
+    event("health_status: unhealthy", "h", { at: at + 6000 }),
+  ].join("\n"), t.cx);
+  assert.deepEqual(titles(), ["h is unhealthy", "h is unhealthy"]);
+});
+
+test("after a gap, exits are found by comparing lists (143 skipped)", () => {
+  const t = makeView();
+  t.view.containers = [
+    { id: "x", name: "x", state: "running", project: "\u0000standalone" },
+    { id: "y", name: "y", state: "running", project: "\u0000standalone" },
+  ];
+  t.view.diffExits([
+    { id: "x", name: "x", image: "i", state: "exited", code: "2", project: "\u0000standalone" },
+    { id: "y", name: "y", image: "i", state: "exited", code: "143", project: "\u0000standalone" },
+  ], t.cx);
+  t.fire();
+  assert.deepEqual(titles(), ["x exited (2)"]);
+});
+
+// ── problems view ────────────────────────────────────────────────────────────
+
+test("problems: unhealthy, restarting, failed; 137 only when out of memory", async () => {
+  const t = makeView();
+  await load(t, [
+    psLine({ id: "ok", status: "Up 1 minute (healthy)" }),
+    psLine({ id: "sick", status: "Up 1 minute (unhealthy)" }),
+    psLine({ id: "loop", state: "restarting", status: "Restarting (1) 2 seconds ago" }),
+    psLine({ id: "fail", state: "exited", status: "Exited (2) 1 minute ago" }),
+    psLine({ id: "stopped", state: "exited", status: "Exited (143) 1 minute ago" }),
+    psLine({ id: "killed", state: "exited", status: "Exited (137) 1 minute ago" }),
+    psLine({ id: "oom", state: "exited", status: "Exited (137) 1 minute ago" }),
+  ]);
+  t.view.oom.oom = true;
+  t.view.setMode("problems", t.cx);
+  assert.deepEqual(t.view.visibleRows().map((c) => c.id).sort(), ["fail", "loop", "oom", "sick"]);
+  const { texts } = t.render();
+  assert.ok(texts.includes("⚠ 4"));
+});
+
+// ── compose actions ──────────────────────────────────────────────────────────
+
+test("compose up runs in a tab with the project's files, and expects its exits", async () => {
+  const t = makeView();
+  await load(t, [psLine({ id: "a", labels: COMPOSE("shop", "api") })]);
+  t.view.composeTab("shop", t.view.containers[0].compose, "up");
+  const { name, args } = state.runs.at(-1);
+  assert.equal(name, "tab.new");
+  assert.equal(args.folder, "/w/shop");
+  assert.deepEqual(args.argv.slice(4), [
+    "docker", "compose", "-p", "shop", "--project-directory", "/w/shop",
+    "-f", "/w/shop/a.yml", "-f", "/w/shop/b.yml", "--env-file", "/w/shop/.env", "up", "-d",
+  ]);
+  assert.ok(t.view.expectedExit.a);
+});
+
+test("the ⋯ row offers up/pull/down only when the compose files are here", async () => {
+  const t = makeView();
+  await load(t, [psLine({ id: "a", labels: COMPOSE("shop", "api") })]);
+  t.view.moreOpen = "shop";
+  assert.ok(t.render().texts.includes("Compose files aren't on this machine"));
+
+  const u = makeView();
+  state.files.add("/w/shop/a.yml");
+  state.files.add("/w/shop/b.yml");
+  await load(u, [psLine({ id: "a", labels: COMPOSE("shop", "api") })]);
+  u.view.moreOpen = "shop";
+  const { els } = u.render();
+  for (const id of ["gup-shop", "gpull-shop", "gdown-shop", "gdir-shop"]) assert.ok(els.has(id), id);
+  u.click("gdown-shop");
+  assert.equal(state.runs.length, 0, "down asks first");
+  u.render();
+  u.click("gdown-shop");
+  assert.match(state.runs.at(-1).args.name, /compose down: shop/);
+});
+
+// ── prune and disk use ───────────────────────────────────────────────────────
+
+test("prune asks first, then reports what it reclaimed", async () => {
+  const t = makeView();
+  state.exec = (cmd, args) => (args[0] === "system" && args[1] === "df"
+    ? { code: 0, stdout: '{"Type":"Images","Size":"9.884GB","Reclaimable":"1GB","TotalCount":"3"}\n{"Type":"Build Cache","Size":"61.58GB","Reclaimable":"52GB","TotalCount":"9"}', stderr: "" }
+    : args[0] === "system" && args[1] === "prune"
+      ? { code: 0, stdout: "Deleted build cache objects:\nabc\n\nTotal reclaimed space: 1.21GB\n", stderr: "" }
+      : { code: 0, stdout: "", stderr: "" });
+  t.view.loaded = true;
+  t.view.refreshDf(t.cx);
+  await t.settle();
+  const { texts } = t.render();
+  assert.ok(texts.includes("Images 9.9GB · Cache 62GB"), texts.join(" | "));
+
+  t.click("prune");
+  assert.ok(!state.execs.some((c) => c[2] === "prune"), "first click only arms");
+  t.render();
+  t.click("prune");
+  await t.settle();
+  assert.deepEqual(state.execs.find((c) => c[2] === "prune"), ["docker", "system", "prune", "-f"]);
+  assert.deepEqual(state.notes.at(-1), { title: "Pruned", body: "Reclaimed 1.21GB", level: "success" });
+});
+
+// ── keys and copy ────────────────────────────────────────────────────────────
+
+test("keys move the selection, open logs and copy", async () => {
+  const t = makeView({ focused: true });
+  await load(t, [psLine({ id: "a", labels: COMPOSE("shop", "api") }), psLine({ id: "b", labels: COMPOSE("shop", "web") })]);
+  t.key("j");
+  assert.equal(t.view.selected, "a");
+  t.key("down");
+  assert.equal(t.view.selected, "b");
+  t.key("down");
+  assert.equal(t.view.selected, "b", "stays on the last row");
+  t.key("k");
+  t.key("y");
+  assert.equal(t.cx.clipboard, "a");
+  t.key("y", { modifiers: { shift: true, control: false, alt: false, platform: false } });
+  assert.equal(t.cx.clipboard, "a", "the full ID (here the same as the name)");
+  t.key("enter");
+  assert.deepEqual(state.runs.at(-1).args.argv, ["docker", "logs", "-f", "--tail", "300", "a"]);
+  t.key("/", { key_char: "/" });
+  assert.ok(t.view.filter.focused);
+});
+
+test("in the filter, esc clears it first, then leaves it", () => {
+  const t = makeView({ focused: true });
+  t.view.filter.emit("focus", t.cx);
+  t.view.filter.set_value("api");
+  t.view.query = "api";
+  t.key("escape");
+  assert.equal(t.view.query, "");
+  assert.equal(t.view.filter.value(), "");
+  t.key("escape");
+  assert.ok(t.view.focus.is_focused());
+});
+
+test("ctrl and cmd chords are left to Herdr", async () => {
+  const t = makeView({ focused: true });
+  await load(t, [psLine({ id: "a" })]);
+  t.key("j", { modifiers: { shift: false, control: true, alt: false, platform: false } });
+  assert.equal(t.view.selected, null);
+});
+
+test("the copy button copies the name, or the ID with shift", async () => {
+  const t = makeView();
+  await load(t, [psLine({ id: "abc123", name: "web" })]);
+  t.view.hovered = "abc123";
+  t.render();
+  t.click("copy-abc123");
+  assert.equal(t.cx.clipboard, "web");
+  t.render();
+  t.click("copy-abc123", { shift: true });
+  assert.equal(t.cx.clipboard, "abc123");
+});
+
+// ── rendering ────────────────────────────────────────────────────────────────
+
+test("renders every mode, a docker error and the empty states without throwing", async () => {
+  const t = makeView({ focused: true });
+  await load(t, [
+    psLine({ id: "a", labels: COMPOSE("shop", "api"), ports: "0.0.0.0:8080->80/tcp" }),
+    psLine({ id: "b", state: "exited", status: "Exited (139) 1 minute ago" }),
+    psLine({ id: "c", state: "paused", status: "Up 1 minute (Paused)" }),
+  ]);
+  t.view.selected = "a";
+  t.view.hovered = "b";
+  t.view.hoveredGroup = "shop";
+  for (const mode of ["all", "running", "problems"]) {
+    t.view.setMode(mode, t.cx);
+    t.render();
+  }
+  t.view.setMode("all", t.cx);
+  assert.ok(t.render().texts.includes("Exited (139) 1 minute ago · segfault"));
+
+  t.view.error = "Cannot connect to the Docker daemon";
+  assert.ok(t.render().texts.includes("Docker isn't reachable"));
+  t.view.error = "permission denied while trying to connect";
+  assert.ok(t.render().texts.includes("No permission to talk to Docker"));
+
+  const e = makeView();
+  await load(e, []);
+  assert.ok(e.render().texts.includes("No containers"));
+});

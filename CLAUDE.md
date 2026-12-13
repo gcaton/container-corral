@@ -4,14 +4,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-Container Corral, a [Herdr](https://herdr.dev) mod (`container-corral`): a right-docked side panel listing Docker containers grouped by compose project, with stop/start/restart, logs and shell actions. The whole mod is `mods/container-corral/main.js` (one view class) plus `mods/container-corral/mod.json` (dock placement, size, `focusable`, command-palette entry). No build step, no package manager, no tests.
+Container Corral, a [Herdr](https://herdr.dev) mod (`container-corral`): a right-docked side panel listing Docker containers grouped by compose project, with stop/start/restart, logs and shell actions. The whole mod is `mods/container-corral/main.js` (one view class) plus `mods/container-corral/mod.json` (dock placement, size, `focusable`, command-palette entry). No build step, no package manager; tests run main.js under Node against stubs.
 
 Shared as a Herdr mod (herdr.dev/mods): the repo is laid out like Herdr's home (`mods/<name>/`), with `RECIPE.md` (a brief another agent rebuilds the mod from, sections fixed by Herdr's AGENTS.md: What you see, How it behaves, Built from, Watch out, Done when) and `preview.png` at the root, and the GitHub topic `herdr-mod`. Behaviour changes should update `RECIPE.md` and the README; look changes need a new `preview.png` (taken from a copy of the mod filtered to demo containers, so no real container names show).
 
 ## Commands
 
 - `./install.sh` — copies `mods/container-corral/main.js` and `mod.json` into `${HERDR_APP_HOME:-~/.config/herdr-app}/mods/container-corral` and runs `herdr-app check` on it. Re-run after every edit; Herdr hot-reloads the copied folder but does not watch a symlink (the script removes one if present).
-- `herdr-app check <dir>` — validates the mod; this is the closest thing to a test. Inside `init`, `checking()` returns true during a check, so the mod skips polling/exec then.
+- `node --test 'tests/*.test.mjs'` — the tests (also run in CI). `tests/helpers.mjs` copies main.js with its `gpui-kit`/`gpui-base`/`herdr` imports pointed at `tests/stub.mjs`, whose elements record text, tooltips and click handlers by id; `makeView()` gives a view, a fake `cx`, `settle()` for spawned work, `fire()` for timers, `render()`, `click(id)` and `key(k)`. Add a test with every behaviour change.
+- `herdr-app check <dir>` — validates the mod in Herdr's real runtime; the tests can't catch a wrong element method or API name, this can. Inside `init`, `checking()` returns true during a check, so the mod skips polling/exec then.
 - `git config core.hooksPath .githooks` — enables the local commit-msg hook.
 - `scripts/check-commit-msg.sh <file>` (or message on stdin) — the Conventional Commits check used by the hook and by CI (every pushed commit and PR titles).
 

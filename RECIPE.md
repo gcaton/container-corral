@@ -79,6 +79,7 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
 - Interactive elements need stable ids (`row-<id>`, `stop-<id>`, `g-<project>` …). Buttons must call `cx.stop_propagation()`, or the row's click opens logs as well.
 - Don't call `setBadge`: Herdr owns the app badge. Don't use `cx.bind_keys`: its bindings apply to the whole app.
 - Under `herdr-app check`, `checking()` is true: skip polling, `exec` and the `nextCommand` loop.
+- Built and tested on Linux with herdr-app 0.1.21; the tabs need `sh` (and `less` or `$PAGER`), so not Windows.
 - It assumes `docker` (with compose v2) is on PATH; Podman's docker shim mostly works. It doesn't virtualise long lists.
 
 ## Done when
