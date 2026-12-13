@@ -12,7 +12,7 @@ A [Herdr](https://herdr.dev) side panel that lists your Docker containers live, 
 - Filter box for name, image or project.
 - Footer: disk used by images, volumes and build cache, and **prune** (`docker system prune -f`, click twice; volumes are kept).
 - Notifications when containers exit on their own (batched when a stack goes down), keep crashing (a second exit within 10 minutes; then muted for 15) or turn unhealthy. Containers started with `--rm` are included. Stops you ask for, here or with `docker stop` / `compose down` elsewhere, aren't reported.
-- Polls `docker ps -a` every 4 s, paused while the Herdr window is hidden. Uses the current docker context (`docker context use ...`).
+- Polls `docker ps -a` every 4 s. It pauses while the Herdr window is hidden, and stops completely while the panel itself is hidden. Uses the current docker context (`docker context use ...`).
 
 ### Keys
 
@@ -29,6 +29,14 @@ herdr-app check ~/.config/herdr-app/mods/container-corral
 ```
 
 Herdr docks it on the right the first time it sees the folder. It's also in the command palette as **Docker containers**.
+
+### Showing, hiding and removing it
+
+Herdr has no on/off switch for mods: a mod is on while its folder is in `~/.config/herdr-app/mods/`, and your layout decides where it shows.
+
+- **Hide or show the docked panel** with `layout.hide`, `layout.show` or `layout.toggle` and the panel's block id from your layout file (`~/.config/herdr-app/layouts/<layout>.json`, the block whose `"mod"` is `"container-corral"`), e.g. `herdr-app do layout.toggle '{"id":"<block id>"}'`. Herdr remembers the choice. A hidden panel runs no docker commands and sends no notifications; when it's shown again it starts fresh rather than reporting what happened meanwhile.
+- **Open it as a pop-up** from the command palette: **Docker containers** (again closes it).
+- **Remove it** by deleting `~/.config/herdr-app/mods/container-corral` and its block from the layout.
 
 Needs `docker` with compose v2 on PATH. It uses whatever the current docker context is.
 

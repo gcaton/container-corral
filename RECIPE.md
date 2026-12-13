@@ -19,7 +19,7 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
 
 ## How it behaves
 
-- **Live data.** The list refreshes every 4 s and stats every 10 s. Disk use refreshes every 60 s. All polling pauses while the Herdr window is hidden.
+- **Live data.** The list refreshes every 4 s and stats every 10 s. Disk use refreshes every 60 s. All polling pauses while the Herdr window is hidden (exits from that gap are reported when it returns) and stops while the panel's layout block is hidden (nothing is reported for that time; the panel starts fresh when shown).
 - **Clicking a row** follows its logs in a new tab (`docker logs -f --tail 300`).
 - **Hovering a row** puts these buttons where the stats were:
   - running: ■ stop, ⏸ pause
@@ -78,6 +78,7 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
 - Docker's restart backoff resets after 10 s of uptime, so a slow crash loop exits only every half minute or so. Count exits over 10 minutes, not one.
 - Interactive elements need stable ids (`row-<id>`, `stop-<id>`, `g-<project>` …). Buttons must call `cx.stop_propagation()`, or the row's click opens logs as well.
 - Don't call `setBadge`: Herdr owns the app badge. Don't use `cx.bind_keys`: its bindings apply to the whole app.
+- Herdr keeps a hidden layout block's view and timers running but stops calling its `render()`. Treat "not rendered for 12 s" as hidden and skip polling, and call `cx.notify()` from the timer so that being shown again triggers a render. While the window is hidden nothing renders either, so don't mistake that for the panel being hidden.
 - Under `herdr-app check`, `checking()` is true: skip polling, `exec` and the `nextCommand` loop.
 - Built and tested on Linux with herdr-app 0.1.21; the tabs need `sh` (and `less` or `$PAGER`), so not Windows.
 - It assumes `docker` (with compose v2) is on PATH; Podman's docker shim mostly works. It doesn't virtualise long lists.

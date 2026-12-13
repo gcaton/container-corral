@@ -9,6 +9,9 @@ import { exec, theme, run, notify, window, checking, readTextFile, nextCommand }
 const POLL_MS = 4000;
 const STATS_MS = 10000;
 const DF_MS = 60000;
+// Herdr stops calling render() for a hidden layout block but keeps the view
+// and its timers alive. Not drawn for this long means hidden: poll nothing.
+const HIDDEN_MS = 3 * POLL_MS;
 // An exit within this long of our own stop/restart is expected, not a crash.
 const EXPECTED_EXIT_MS = 30000;
 const EVENTS_OVERLAP_S = 30;
@@ -252,6 +255,9 @@ export default class Containers extends View {
     this.filterFocused = false;
     this.oom = {};
     this.focus = cx.focus_handle();
+    // When render() last ran; 0 so a panel that starts hidden never polls.
+    this.renderedAt = 0;
+    this.hidden = false;
     this.collapsed = loadJSON("containers.collapsed", {});
     this.busy = {};
     this.busyProject = {};
@@ -294,7 +300,7 @@ export default class Containers extends View {
       }
     });
     cx.timer.every(POLL_MS, (cx) => {
-      if (window()?.visible === false) return;
+      if (!this.active(cx)) return;
       const now = Date.now() / 1000;
       if (now - this.eventsUntil > EVENTS_GAP_S) {
         // Too long for the daemon's event history: diff the next poll instead.
@@ -306,16 +312,42 @@ export default class Containers extends View {
       this.refreshEvents(cx);
     });
     cx.timer.every(STATS_MS, (cx) => {
-      if (window()?.visible === false) return;
+      if (!this.active(cx)) return;
       this.refreshStats(cx);
     });
     cx.timer.every(DF_MS, (cx) => {
-      if (window()?.visible === false) return;
+      if (!this.active(cx)) return;
       this.refreshDf(cx);
     });
     this.refresh(cx);
     this.refreshContext(cx);
     this.refreshDf(cx);
+  }
+
+  // Whether timers should poll: not while the window is hidden, and not while
+  // this panel is (see HIDDEN_MS). A hidden panel is off: when it's shown
+  // again, what happened meanwhile is skipped, not reported.
+  active(cx) {
+    const now = Date.now();
+    if (window()?.visible === false) {
+      // Nothing renders while the window is away. A panel that was showing
+      // stays "shown", so the window's own catch-up (diffExits) still runs.
+      if (!this.hidden) this.renderedAt = now;
+      return false;
+    }
+    if (now - this.renderedAt >= HIDDEN_MS) {
+      this.hidden = true;
+      cx.notify(); // if the panel is shown again, this render notices
+      return false;
+    }
+    if (this.hidden) {
+      this.hidden = false;
+      this.eventsFloor = now / 1000;
+      this.eventsUntil = now / 1000;
+      this.diffNext = false;
+      this.pendingExits = [];
+    }
+    return true;
   }
 
   // A poll skips if one is already in flight; `force` (after an action or the
@@ -1030,6 +1062,7 @@ export default class Containers extends View {
   }
 
   render(cx) {
+    this.renderedAt = Date.now();
     const t = theme();
     const running = this.containers.filter((c) => c.state === "running").length;
     const problems = this.containers.filter((c) => isProblem(c, this.oom[c.id])).length;

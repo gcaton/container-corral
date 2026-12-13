@@ -320,3 +320,29 @@ test("renders every mode, a docker error and the empty states without throwing",
   await load(e, []);
   assert.ok(e.render().texts.includes("No containers"));
 });
+
+// ── hidden panel ─────────────────────────────────────────────────────────────
+
+test("a panel that isn't drawn stops polling, and resumes when drawn", () => {
+  const t = makeView();
+  t.render();
+  assert.equal(t.view.active(t.cx), true);
+  t.view.renderedAt = Date.now() - 20000; // Herdr hasn't drawn it for 20 s
+  assert.equal(t.view.active(t.cx), false);
+  assert.equal(t.view.hidden, true);
+  t.render(); // shown again
+  assert.equal(t.view.active(t.cx), true);
+  assert.equal(t.view.hidden, false);
+});
+
+test("showing a hidden panel skips what happened meanwhile", () => {
+  const t = makeView();
+  t.view.renderedAt = Date.now() - 20000;
+  t.view.active(t.cx);
+  t.view.eventsUntil = Date.now() / 1000 - 600; // ten minutes hidden
+  t.view.diffNext = true;
+  t.render();
+  t.view.active(t.cx);
+  assert.equal(t.view.diffNext, false);
+  assert.ok(Date.now() / 1000 - t.view.eventsFloor < 1, "events read from now on");
+});
