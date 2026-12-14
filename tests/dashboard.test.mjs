@@ -592,3 +592,22 @@ test("eight tabs; Compose only for a compose container", async () => {
   els = t.render().els;
   assert.ok(els.has("dash-tab-compose"));
 });
+
+test("a stopped container's zero stats don't overwrite the charts", async () => {
+  const t = await makeDashboard({ dashboard: "zero-api-1", tab: "logs" });
+  fakeDocker();
+  t.view.refreshInspect(t.cx);
+  await t.settle();
+  t.view.poll(t.cx);
+  await t.settle();
+  assert.equal(t.view.samples.length, 1);
+  fakeDocker({ info: inspectJson({ status: "exited", exitCode: 137 }), stats: STATS("0.00%", "0B / 0B") });
+  t.view.refreshInspect(t.cx);
+  await t.settle();
+  t.view.poll(t.cx);
+  await t.settle();
+  assert.equal(t.view.samples.length, 1, "no zero sample");
+  const all = t.render().texts.join("\n");
+  assert.doesNotMatch(all, /0 B \/ 0 B/);
+  assert.match(all, /MEM/);
+});

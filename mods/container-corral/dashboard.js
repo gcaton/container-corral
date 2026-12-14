@@ -712,6 +712,13 @@ export class Dashboard extends View {
 
   poll(cx) {
     const again = ++this.polls % INSPECT_EVERY === 0;
+    // Stopped: docker stats would answer zeros, which would flatten the charts.
+    // Keep the history as it was and watch for a start instead.
+    if (this.info && this.info.state !== "running") {
+      if (this.latest) { this.latest = null; this.remember(); cx.notify(); }
+      this.refreshInspect(cx);
+      return;
+    }
     cx.spawn(async (cx) => {
       let ok = false;
       try {
