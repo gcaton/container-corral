@@ -5,8 +5,9 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { exec, theme, run, notify, window, checking, nextCommand, props } from "herdr";
-import { STATE_COLOR, tint, parsePorts, remoteHost, dotColor, loadJSON, errText, portUrl, composeBase, TAB_SCRIPT, filesHere, composeBuilds, rebuildTab, rebuildTip } from "./common.js";
+import { STATE_COLOR, tint, parsePorts, remoteHost, dotColor, loadJSON, errText, portUrl, composeBase, TAB_SCRIPT, filesHere, composeBuilds, rebuildTab, rebuildTip, NO_PROJECT, parsePs } from "./common.js";
 import { Dashboard, openDashboard as openDashboardWindow } from "./dashboard.js";
+import { Graph } from "./graph.js";
 
 const POLL_MS = 4000;
 const STATS_MS = 10000;
@@ -39,42 +40,17 @@ const STALE_FAILS = 3;
 const EXIT_BATCH_MS = 10000;
 // ...but a batch is never held longer than this.
 const EXIT_MAX_WAIT_MS = 30000;
-const NO_PROJECT = "\u0000standalone";
 // A group header's key in `selected`: no container id starts like this.
 const groupKey = (name) => `\u0001${name}`;
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 
-// `docker ps` joins labels with commas, and some values (compose's
-// config_files, depends_on) are comma lists themselves: a piece without "="
-// continues the previous value.
-function parseLabels(text) {
-  const labels = {};
-  let last = null;
-  for (const pair of (text ?? "").split(",")) {
-    const i = pair.indexOf("=");
-    if (i > 0) {
-      last = pair.slice(0, i);
-      labels[last] = pair.slice(i + 1);
-    } else if (last) {
-      labels[last] += `,${pair}`;
-    }
-  }
-  return labels;
-}
 
 
 
 // "Up 2 minutes (unhealthy)" → "unhealthy"; null when there's no healthcheck.
-function parseHealth(status) {
-  const m = /\((healthy|unhealthy|health: starting)\)/.exec(status ?? "");
-  return m ? (m[1] === "health: starting" ? "starting" : m[1]) : null;
-}
 
 // "Exited (137) 3 seconds ago" → "137"
-function exitCode(status) {
-  return /Exited \((\d+)\)/.exec(status ?? "")?.[1] ?? null;
-}
 
 // docker's "Up About a minute (health: starting)" → "Up 1 min (starting)":
 // the units the dashboard's status uses.
@@ -124,38 +100,8 @@ function span(ms) {
   return ms < 60000 ? `${Math.max(1, Math.round(ms / 1000))} s` : `${Math.round(ms / 60000)} min`;
 }
 
-function splitList(text) {
-  return (text ?? "").split(",").filter(Boolean);
-}
 
 
-function parse(stdout) {
-  return stdout
-    .split("\n")
-    .filter((line) => line.trim())
-    .map((line) => {
-      const c = JSON.parse(line);
-      const labels = parseLabels(c.Labels);
-      return {
-        id: c.ID,
-        name: c.Names,
-        image: c.Image,
-        state: c.State,
-        status: c.Status,
-        ports: parsePorts(c.Ports),
-        health: parseHealth(c.Status),
-        code: exitCode(c.Status),
-        project: labels["com.docker.compose.project"] ?? NO_PROJECT,
-        service: labels["com.docker.compose.service"],
-        // Where compose ran from, so `up`/`pull`/`down` can find the files.
-        compose: labels["com.docker.compose.project.working_dir"] ? {
-          dir: labels["com.docker.compose.project.working_dir"],
-          files: splitList(labels["com.docker.compose.project.config_files"]),
-          envFiles: splitList(labels["com.docker.compose.project.environment_file"]),
-        } : null,
-      };
-    });
-}
 
 // `docker stats` lines → { [name]: "0.4% · 12.3MiB" }
 function parseStats(stdout) {
@@ -215,6 +161,12 @@ export default class Containers extends View {
     if (props()?.dashboard) {
       this.dash = new Dashboard();
       this.dash.init(undefined, cx);
+      return;
+    }
+    // Given `graph`, it's a compose project's connectivity graph.
+    if (props()?.graph) {
+      this.graph = new Graph();
+      this.graph.init(undefined, cx);
       return;
     }
     this.containers = [];
@@ -361,7 +313,7 @@ export default class Containers extends View {
       try {
         const r = await exec("docker", ["ps", "-a", "--no-trunc", "--format", "{{json .}}"], { timeout: 10000 });
         if (r.code === 0) {
-          const next = parse(r.stdout);
+          const next = parsePs(r.stdout);
           // this.containers is still the list from before a gap or an outage.
           if (this.diffNext && this.loaded) this.diffExits(next, cx);
           this.diffNext = false;
@@ -893,6 +845,7 @@ export default class Containers extends View {
   // Keys while the panel has focus. Stop and restart ask for a second press
   // (as rm asks for a second click); removing stays on the mouse.
   onKey(e, cx) {
+    if (this.graph) return this.graph.onKey(e, cx);
     const m = e.modifiers;
     if (m.control || m.alt || m.platform) return;
     if (this.filterFocused) {
@@ -1235,6 +1188,7 @@ export default class Containers extends View {
 
   render(cx) {
     if (this.dash) return this.dash.render(cx);
+    if (this.graph) return this.graph.render(cx);
     this.renderedAt = Date.now();
     const t = theme();
     const running = this.containers.filter((c) => c.state === "running").length;

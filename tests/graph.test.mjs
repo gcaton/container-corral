@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { loadModule, state } from "./helpers.mjs";
+import { loadModule, state, makeGraph, makeView, psLine } from "./helpers.mjs";
 import { reset } from "./stub.mjs";
 
 import { REFERENCE, bigGraph } from "./graph-fixture.mjs";
@@ -161,6 +161,12 @@ test("rows are ordered to keep lines short", () => {
   assert.deepEqual(layoutGraph(g(["a>q", "b>p", "c>q", "d>p"])).columns, [["b", "d", "a", "c"], ["p", "q"]]);
 });
 
+test("services with no link inside the columns sit below the ones that have", () => {
+  // b and y only use the hub; alphabetical would put b between x and z.
+  const hub = [..."abcxyz"].map((u) => `${u}>db`);
+  assert.deepEqual(layoutGraph(g([...hub, "a>x", "c>z"])).columns, [["a", "c"], ["x", "z", "b", "y"]]);
+});
+
 test("uses and usedBy list neighbours", () => {
   const l = layoutGraph(g(["a>b", "c>b"]));
   assert.deepEqual(l.usedBy.b, ["a", "c"]);
@@ -197,4 +203,189 @@ test("200 services and 600 edges lay out in under a second", () => {
   const l = layoutGraph(big);
   assert.ok(performance.now() - t < 1000);
   assert.equal(l.columns.flat().length + l.loose.length + l.hubs.length, 200);
+});
+
+// The graph window for project "shop". `answers` can replace what compose
+// config and docker ps say later on.
+async function open(services, ps = []) {
+  const answers = { config: { code: 0, stdout: JSON.stringify({ services }), stderr: "" }, ps: { code: 0, stdout: ps.join("\n"), stderr: "" } };
+  const t = await makeGraph({ graph: { project: "shop", info: INFO }, overlay: "o1" }, { live: true });
+  t.answers = answers;
+  await t.settle(); // init's own first reads, answered with nothing
+  state.execs.length = 0;
+  state.exec = (_cmd, args) => (args.includes("config") ? answers.config : args[0] === "ps" ? answers.ps : { code: 0, stdout: "", stderr: "" });
+  t.view.load(t.cx);
+  t.view.poll(t.cx);
+  await t.settle();
+  return t;
+}
+const calls = (word) => state.execs.filter((c) => c.includes(word));
+const dep = (...names) => ({ depends_on: names });
+// a..f depend on db (a hub); web depends on a.
+const hubServices = () => ({ ...Object.fromEntries([..."abcdef"].map((n) => [n, dep("db")])), web: dep("a"), db: {} });
+const box = (service, extra = {}) => psLine({ id: `${service}1`, name: `shop-${service}-1`, labels: `com.docker.compose.project=shop,com.docker.compose.service=${service}`, ...extra });
+
+test("boxes, hubs and tags render with ids; hub edges are not drawn at rest", async () => {
+  const t = await open(hubServices());
+  const { els } = t.render();
+  assert.ok(els.has("gn-web") && els.has("gn-a") && els.has("gh-db") && els.has("gt-a-db"));
+  assert.ok(!els.has("gn-db"));
+  assert.equal(els.get("gt-a-db").tip, "depends on db");
+  assert.deepEqual(t.view.drawnEdges(), [{ from: "web", to: "a", kind: "depends", lit: false }]);
+});
+
+test("hovering a hub draws its edges lit; leaving hides them", async () => {
+  const t = await open(hubServices());
+  t.render();
+  t.hover("gh-db");
+  const drawn = t.view.drawnEdges();
+  assert.equal(drawn.length, 7);
+  assert.deepEqual(drawn.filter((e) => e.lit).map((e) => e.to), Array(6).fill("db"));
+  t.render();
+  t.hover("gh-db", false);
+  assert.equal(t.view.drawnEdges().length, 1);
+});
+
+test("hovering a tag draws just that link", async () => {
+  const t = await open(hubServices());
+  t.render();
+  t.hover("gt-c-db");
+  assert.deepEqual(t.view.drawnEdges().filter((e) => e.lit), [{ from: "c", to: "db", kind: "depends", lit: true }]);
+});
+
+test("hovering a box lights only its own edges", async () => {
+  const t = await open({ web: dep("api"), api: dep("ref"), jobs: dep("ref"), ref: {} });
+  t.render();
+  t.hover("gn-api");
+  assert.deepEqual(t.view.drawnEdges().map((e) => `${e.from}>${e.to}:${e.lit}`), ["api>ref:true", "jobs>ref:false", "web>api:true"]);
+});
+
+test("a box's tooltip says what it depends on, mentions and is used by", async () => {
+  const t = await open({ web: dep("api"), api: { depends_on: ["ref"], environment: { U: "http://mail:25" } }, ref: {}, mail: {} });
+  const { els } = t.render();
+  const tip = els.get("gn-api").tip;
+  assert.match(tip, /depends on: ref/);
+  assert.match(tip, /mentions: mail/);
+  assert.match(tip, /used by: web/);
+  assert.doesNotMatch(els.get("gn-web").tip, /used by|mentions/);
+});
+
+test("a box shows state and ports; none is 'not created'; several is ×N with the worst state", async () => {
+  const t = await open({ web: dep("api"), api: dep("db"), db: {} }, [
+    box("web", { ports: "0.0.0.0:8080->80/tcp" }),
+    box("api"), box("api", { id: "api2", name: "shop-api-2", state: "exited", status: "Exited (1) 2 minutes ago" }),
+  ]);
+  const { els, texts } = t.render();
+  assert.ok(texts.includes("8080"));
+  assert.match(els.get("gn-web").tip, /running/);
+  assert.match(els.get("gn-db").tip, /not created/);
+  assert.ok(texts.includes("×2"));
+  assert.match(els.get("gn-api").tip, /exited/);
+});
+
+test("a container whose service isn't in the config is ignored", async () => {
+  const t = await open({ web: {} }, [box("web"), box("ghost")]);
+  const { els } = t.render();
+  assert.ok(els.has("gn-web") && !els.has("gn-ghost"));
+});
+
+test("clicking a box with one container opens its dashboard; with none or several does nothing", async () => {
+  const t = await open({ web: dep("api"), api: dep("db"), db: {} }, [box("web"), box("api"), box("api", { id: "api2", name: "shop-api-2" })]);
+  state.hc = (args) => ({ code: 0, stdout: JSON.stringify(args[0] === "ls" ? { terminals: [] } : { address: "t9", state: "live" }), stderr: "" });
+  t.render();
+  t.click("gn-db");
+  t.click("gn-api");
+  await t.settle();
+  assert.equal(state.overlays.length, 0);
+  t.click("gn-web");
+  await t.settle();
+  assert.equal(state.overlays.length, 1);
+  assert.match(state.overlays[0].key, /^corral:shop-web-1/);
+});
+
+test("the header counts services and links, and close and escape close the overlay", async () => {
+  const t = await open(hubServices());
+  const { texts } = t.render();
+  assert.ok(texts.includes("8 services, 7 links"));
+  assert.ok(texts.includes("depends on") && texts.includes("mentioned in config"));
+  t.click("g-close");
+  t.key("escape");
+  assert.deepEqual(state.closed, ["o1", "o1"]);
+});
+
+test("a failed compose config shows its error and a refresh, and no notification", async () => {
+  const t = await open({ web: {} });
+  t.answers.config = { code: 1, stdout: "", stderr: "yaml: line 3: bad indent" };
+  t.render();
+  t.click("g-refresh");
+  await t.settle();
+  const { texts, els } = t.render();
+  assert.ok(texts.some((x) => x.includes("bad indent")));
+  assert.ok(els.has("g-refresh") && !els.has("gn-web"));
+  assert.equal(state.notes.length, 0);
+});
+
+test("no edges: the boxes and the 'No links are declared' line", async () => {
+  const t = await open({ web: {}, api: {} });
+  const { texts, els } = t.render();
+  assert.ok(els.has("gn-web") && els.has("gn-api"));
+  assert.ok(texts.includes("No links are declared in this project's compose files."));
+});
+
+test("refresh after the hovered service is gone clears hover and doesn't throw", async () => {
+  const t = await open({ web: dep("api"), api: {} });
+  t.render();
+  t.hover("gn-api");
+  t.answers.config = { code: 0, stdout: JSON.stringify({ services: { web: {} } }), stderr: "" };
+  t.click("g-refresh");
+  await t.settle();
+  assert.deepEqual(t.view.drawnEdges(), []);
+  assert.ok(t.render().els.has("gn-web"));
+  t.answers.config = { code: 0, stdout: JSON.stringify({ services: {} }), stderr: "" };
+  t.click("g-refresh");
+  await t.settle();
+  assert.ok(t.render().texts.includes("No services in this project's compose files."));
+});
+
+test("a failed docker ps keeps the last states", async () => {
+  const t = await open({ web: {} }, [box("web")]);
+  t.answers.ps = { code: 1, stdout: "", stderr: "daemon busy" };
+  t.tick();
+  await t.settle();
+  assert.match(t.render().els.get("gn-web").tip, /running/);
+});
+
+test("the state poll runs docker ps with the project filter and never re-reads the config", async () => {
+  const t = await open({ web: {} });
+  const before = calls("ps").length;
+  t.tick();
+  await t.settle();
+  assert.equal(calls("ps").length, before + 1);
+  assert.ok(calls("ps").at(-1).includes("label=com.docker.compose.project=shop"));
+  assert.equal(calls("config").length, 1);
+});
+
+test("a check loads nothing and starts no timer", async () => {
+  const t = await makeGraph({ graph: { project: "shop", info: INFO } });
+  await t.settle();
+  t.tick();
+  assert.equal(state.execs.length, 0);
+  t.render();
+});
+
+test("no environment value reaches any text or tooltip", async () => {
+  const t = await open({ api: { environment: { DSN: "postgres://u:hunter2@db:5432/x" } }, db: {} });
+  t.render();
+  t.hover("gn-api");
+  const { texts, els } = t.render();
+  const all = JSON.stringify([texts, [...els.values()].map((e) => e.tip)]);
+  assert.ok(all.includes("mentions: db"));
+  assert.ok(!all.includes("hunter2") && !all.includes("postgres"));
+});
+
+test("main.js delegates to Graph when props().graph is set", () => {
+  const t = makeView({ props: { graph: { project: "shop", info: INFO }, overlay: "o1" } });
+  assert.ok(t.render().els.has("g-close"));
+  t.key("escape");
+  assert.deepEqual(state.closed, ["o1"]);
 });

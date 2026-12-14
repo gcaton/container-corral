@@ -142,3 +142,66 @@ export function rebuildTip(build, service) {
     ? `Rebuild: build ${service}'s image and recreate its container (compose up --build --force-recreate --no-deps)`
     : `Pull & recreate: pull ${service}'s image and recreate its container (compose up --pull always --force-recreate --no-deps)`;
 }
+
+// The group of containers with no compose project.
+export const NO_PROJECT = "\u0000standalone";
+
+// `docker ps` joins labels with commas, and some values (compose's
+// config_files, depends_on) are comma lists themselves: a piece without "="
+// continues the previous value.
+function parseLabels(text) {
+  const labels = {};
+  let last = null;
+  for (const pair of (text ?? "").split(",")) {
+    const i = pair.indexOf("=");
+    if (i > 0) {
+      last = pair.slice(0, i);
+      labels[last] = pair.slice(i + 1);
+    } else if (last) {
+      labels[last] += `,${pair}`;
+    }
+  }
+  return labels;
+}
+
+function parseHealth(status) {
+  const m = /\((healthy|unhealthy|health: starting)\)/.exec(status ?? "");
+  return m ? (m[1] === "health: starting" ? "starting" : m[1]) : null;
+}
+
+function exitCode(status) {
+  return /Exited \((\d+)\)/.exec(status ?? "")?.[1] ?? null;
+}
+
+function splitList(text) {
+  return (text ?? "").split(",").filter(Boolean);
+}
+
+// `docker ps --format '{{json .}}'` output → containers.
+export function parsePs(stdout) {
+  return stdout
+    .split("\n")
+    .filter((line) => line.trim())
+    .map((line) => {
+      const c = JSON.parse(line);
+      const labels = parseLabels(c.Labels);
+      return {
+        id: c.ID,
+        name: c.Names,
+        image: c.Image,
+        state: c.State,
+        status: c.Status,
+        ports: parsePorts(c.Ports),
+        health: parseHealth(c.Status),
+        code: exitCode(c.Status),
+        project: labels["com.docker.compose.project"] ?? NO_PROJECT,
+        service: labels["com.docker.compose.service"],
+        // Where compose ran from, so `up`/`pull`/`down` can find the files.
+        compose: labels["com.docker.compose.project.working_dir"] ? {
+          dir: labels["com.docker.compose.project.working_dir"],
+          files: splitList(labels["com.docker.compose.project.config_files"]),
+          envFiles: splitList(labels["com.docker.compose.project.environment_file"]),
+        } : null,
+      };
+    });
+}

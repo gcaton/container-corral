@@ -100,6 +100,21 @@ export async function makeDashboard(props, { keep = false, live = false } = {}) 
   return harness(new Dashboard(), undefined);
 }
 
+// A connectivity graph window. `live` as for makeDashboard.
+export async function makeGraph(props, { live = false } = {}) {
+  reset();
+  state.checking = !live;
+  state.props = props;
+  const { Graph } = await loadModule("graph.js");
+  const t = harness(new Graph(), undefined);
+  t.hover = (id, on = true) => {
+    const el = state.els.get(id);
+    if (!el?.hover) throw new Error(`nothing hoverable with id ${id}`);
+    el.hover(on, t.cx);
+  };
+  return t;
+}
+
 // One `docker ps --format '{{json .}}'` line.
 export function psLine({ id, name = id, image = "img", state: st = "running", status = "Up 1 minute", ports = "", labels = "" }) {
   return JSON.stringify({ ID: id, Names: name, Image: image, State: st, Status: status, Ports: ports, Labels: labels });

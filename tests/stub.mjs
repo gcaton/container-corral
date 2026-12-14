@@ -77,6 +77,15 @@ export const InputState = {
   },
 };
 
+// Paths record nothing: what's drawn is asked of the view (drawnEdges).
+function pathBuilder() {
+  const b = new Proxy({}, { get: (_t, key) => (key === "build" ? () => ({}) : () => b) });
+  return b;
+}
+export const PathBuilder = { fill: pathBuilder, stroke: pathBuilder };
+// Herdr's app window object: measurements and path painting.
+globalThis.window = { paint_path: () => element() };
+
 export const ScrollHandle = {
   new: () => ({ items: [], scroll_to_item(i) { this.items.push(i); } }),
 };
