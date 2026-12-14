@@ -77,6 +77,10 @@ export const InputState = {
   },
 };
 
+export const ScrollHandle = {
+  new: () => ({ items: [], scroll_to_item(i) { this.items.push(i); } }),
+};
+
 export const exec = async (cmd, args, opts) => {
   state.execs.push([cmd, ...args]);
   return state.exec(cmd, args, opts);

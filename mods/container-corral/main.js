@@ -3,9 +3,9 @@
 // Talks to whatever the current docker context points at (`docker context use`).
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { exec, theme, run, notify, window, checking, nextCommand, props } from "herdr";
-import { STATE_COLOR, parsePorts, remoteHost, dotColor, loadJSON, errText, portUrl, composeBase, TAB_SCRIPT, filesHere, composeBuilds, rebuildTab, rebuildTip } from "./common.js";
+import { STATE_COLOR, tint, parsePorts, remoteHost, dotColor, loadJSON, errText, portUrl, composeBase, TAB_SCRIPT, filesHere, composeBuilds, rebuildTab, rebuildTip } from "./common.js";
 import { Dashboard, openDashboard as openDashboardWindow } from "./dashboard.js";
 
 const POLL_MS = 4000;
@@ -32,11 +32,16 @@ const LOOP_MUTE_MS = 900000;
 // to the "die": an exit that close to one was asked for, wherever from.
 const STOP_GRACE_MS = 15000;
 const CONFIRM_MS = 3000;
+// One failed poll (a timeout, a busy daemon) keeps the list, marked stale;
+// this many in a row, or none ever loaded, shows the error instead.
+const STALE_FAILS = 3;
 // Exits seen within this long of each other become one notification.
 const EXIT_BATCH_MS = 10000;
 // ...but a batch is never held longer than this.
 const EXIT_MAX_WAIT_MS = 30000;
 const NO_PROJECT = "\u0000standalone";
+// A group header's key in `selected`: no container id starts like this.
+const groupKey = (name) => `\u0001${name}`;
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 
@@ -69,6 +74,19 @@ function parseHealth(status) {
 // "Exited (137) 3 seconds ago" → "137"
 function exitCode(status) {
   return /Exited \((\d+)\)/.exec(status ?? "")?.[1] ?? null;
+}
+
+// docker's "Up About a minute (health: starting)" → "Up 1 min (starting)":
+// the units the dashboard's status uses.
+function shortStatus(status) {
+  return (status ?? "")
+    .replace(/Less than a second/i, "1 s")
+    .replace(/About a minute/i, "1 min")
+    .replace(/About an hour/i, "1 h")
+    .replace(/(\d+) seconds?/, "$1 s")
+    .replace(/(\d+) minutes?/, "$1 min")
+    .replace(/(\d+) hours?/, "$1 h")
+    .replace("(health: starting)", "(starting)");
 }
 
 // What an exit code usually means; null when it says nothing useful.
@@ -207,6 +225,12 @@ export default class Containers extends View {
     this.loaded = false;
     this.loading = false;
     this.again = false;
+    this.failures = 0; // polls failed in a row
+    this.stale = null; // why the last poll failed, while the list still shows
+    this.listed = false; // a poll has succeeded: there is a list to keep
+    this.rowMore = null; // the row whose ⋯ line is open
+    this.help = false;
+    this.scroll = ScrollHandle.new();
     this.statsLoading = false;
     this.statsLoaded = false;
     // "all" | "running" | "problems"; older versions stored a showStopped flag.
@@ -343,13 +367,16 @@ export default class Containers extends View {
           this.diffNext = false;
           this.containers = next;
           this.error = null;
+          this.stale = null;
+          this.failures = 0;
+          this.listed = true;
           this.checkComposeFiles(cx);
           if (!this.statsLoaded) this.refreshStats(cx);
         } else {
-          this.error = errText(r);
+          this.failed(errText(r));
         }
       } catch (e) {
-        this.error = errText(null, e);
+        this.failed(errText(null, e));
       }
       this.loaded = true;
       this.loading = false;
@@ -359,6 +386,17 @@ export default class Containers extends View {
       }
       cx.notify();
     });
+  }
+
+  // A poll failed. The list stays (marked stale) until STALE_FAILS in a row.
+  failed(text) {
+    this.failures++;
+    if (!this.listed || this.failures >= STALE_FAILS) {
+      this.error = text;
+      this.stale = null;
+    } else {
+      this.stale = text;
+    }
   }
 
   refreshStats(cx) {
@@ -810,22 +848,50 @@ export default class Containers extends View {
     }));
   }
 
-  // Rows in screen order, skipping collapsed groups: what the arrow keys walk.
-  visibleRows() {
-    return this.groups().flatMap((g) => (this.collapsed[g.name] && !this.query ? [] : g.items));
+  // What the list shows, top to bottom, one entry per child of the scroll
+  // area: group headers, an open ⋯ row, and the rows of open groups. Entries
+  // with a `key` are what the arrow keys walk.
+  entries() {
+    const out = [];
+    for (const g of this.groups()) {
+      // While filtering, show every match even in a collapsed group.
+      const closed = Boolean(this.collapsed[g.name]) && !this.query;
+      const compose = g.name !== NO_PROJECT;
+      const info = compose ? (g.items.find((c) => c.compose)?.compose ?? this.composeProjects().get(g.name)) : null;
+      out.push({ group: g, key: groupKey(g.name), closed, info, first: out.length === 0 });
+      if (info && this.moreOpen === g.name) out.push({ compose: g, info });
+      if (!closed) for (const c of g.items) out.push({ row: c, key: c.id });
+    }
+    return out;
   }
 
+  // Moves the selection over rows and group headers, and scrolls it into
+  // view. From nothing it starts on a row: the first, or the last going up.
   moveSelection(delta, cx) {
-    const rows = this.visibleRows();
-    if (rows.length === 0) return;
-    const i = rows.findIndex((c) => c.id === this.selected);
-    const next = i < 0 ? (delta > 0 ? 0 : rows.length - 1) : Math.max(0, Math.min(rows.length - 1, i + delta));
-    this.selected = rows[next].id;
+    const all = this.entries();
+    const items = all.filter((e) => e.key);
+    const i = items.findIndex((e) => e.key === this.selected);
+    let next;
+    if (i < 0) {
+      const rows = items.filter((e) => e.row);
+      next = delta > 0 ? rows[0] : rows.at(-1);
+      next ??= delta > 0 ? items[0] : items.at(-1);
+    } else {
+      next = items[Math.max(0, Math.min(items.length - 1, i + delta))];
+    }
+    if (!next) return;
+    this.select(next.key, all);
     cx.notify();
   }
 
-  // Keys while the panel has focus. Nothing here is destructive: stop,
-  // restart and rm stay on the mouse.
+  select(key, all = this.entries()) {
+    this.selected = key;
+    const at = all.findIndex((e) => e.key === key);
+    if (at >= 0) this.scroll.scroll_to_item(at);
+  }
+
+  // Keys while the panel has focus. Stop and restart ask for a second press
+  // (as rm asks for a second click); removing stays on the mouse.
   onKey(e, cx) {
     const m = e.modifiers;
     if (m.control || m.alt || m.platform) return;
@@ -849,17 +915,45 @@ export default class Containers extends View {
       return;
     }
     const c = this.containers.find((x) => x.id === this.selected);
-    const key = e.key_char === "/" ? "/" : e.key;
+    const g = c ? null : this.groups().find((x) => groupKey(x.name) === this.selected);
+    const key = e.key_char === "/" || e.key_char === "?" ? e.key_char : e.key;
     switch (key) {
       case "/": this.filter.focus(); break;
+      case "?": this.help = !this.help; break;
       case "down": case "j": this.moveSelection(1, cx); break;
       case "up": case "k": this.moveSelection(-1, cx); break;
-      case "enter": if (c) this.openDashboard(c, cx); break;
-      case "l": if (c) this.openLogs(c); break;
+      case "enter":
+        if (c) this.openDashboard(c, cx);
+        else if (g) this.toggleGroup(g.name, cx);
+        break;
+      case "left": {
+        // Folds the group (of the selected row) and moves to its header.
+        const name = g?.name ?? c?.project;
+        if (name == null || this.query) break;
+        if (!this.collapsed[name]) this.toggleGroup(name, cx);
+        this.select(groupKey(name));
+        break;
+      }
+      case "right": if (g && this.collapsed[g.name]) this.toggleGroup(g.name, cx); break;
+      case "l":
+        if (c) this.openLogs(c);
+        else if (g && g.name !== NO_PROJECT) this.openProjectLogs(g.name);
+        break;
       case "s": if (c?.state === "running") this.openShell(c); break;
       case "i": if (c) this.openInspect(c); break;
       case "y": if (c) this.copy(c, m.shift, cx); break;
+      case "x":
+        if (!c || this.busy[c.id]) break;
+        if (c.state === "paused") this.act(c, "unpause", cx);
+        else if (c.state !== "running" && c.state !== "restarting") this.act(c, "start", cx);
+        else if (this.confirmed(`kstop-${c.id}`, cx)) this.act(c, "stop", cx);
+        break;
+      case "r": if (c && !this.busy[c.id] && this.confirmed(`krestart-${c.id}`, cx)) this.act(c, "restart", cx); break;
       case "escape":
+        if (this.help) {
+          this.help = false;
+          break;
+        }
         this.selected = null;
         if (this.query) {
           this.filter.set_value("");
@@ -886,34 +980,50 @@ export default class Containers extends View {
       .child(`${verb}…`);
   }
 
+  // The buttons a hovered row shows: the few used most. The rest are behind ⋯
+  // (rowMore), so the name keeps its room in a narrow panel.
   rowActions(t, c) {
     const running = c.state === "running";
     const paused = c.state === "paused";
     const rmKey = `rm-${c.id}`;
     const armed = this.confirm === rmKey;
-    const copied = this.copied === c.id;
+    const open = this.rowMore === c.id;
     return h_flex().flex_none().gap(2).items_center()
-      .when(running, (el) => el
-        .child(this.button(t, `stop-${c.id}`, "■", "Stop", (cx) => this.act(c, "stop", cx)))
-        .child(this.button(t, `pause-${c.id}`, "⏸", "Pause", (cx) => this.act(c, "pause", cx))))
-      .when(paused, (el) => el.child(this.button(t, `unpause-${c.id}`, "▶", "Unpause", (cx) => this.act(c, "unpause", cx))))
-      .when(!running && !paused, (el) => el.child(this.button(t, `start-${c.id}`, "▶", "Start", (cx) => this.act(c, "start", cx))))
-      .child(this.button(t, `restart-${c.id}`, "↻", "Restart", (cx) => this.act(c, "restart", cx)))
-      .when(this.rebuildable(c) !== null, (el) => el.child(this.button(t, `rebuild-${c.id}`, this.rebuildable(c) ? "⚒" : "⤓",
-        rebuildTip(this.rebuildable(c), c.service), () => this.rebuild(c))))
+      .when(running, (el) => el.child(this.button(t, `stop-${c.id}`, "■", "Stop (x)", (cx) => this.act(c, "stop", cx))))
+      .when(paused, (el) => el.child(this.button(t, `unpause-${c.id}`, "▶", "Unpause (x)", (cx) => this.act(c, "unpause", cx))))
+      .when(!running && !paused, (el) => el.child(this.button(t, `start-${c.id}`, "▶", "Start (x)", (cx) => this.act(c, "start", cx))))
+      .child(this.button(t, `restart-${c.id}`, "↻", "Restart (r)", (cx) => this.act(c, "restart", cx)))
       .when(!running && !paused, (el) => el.child(this.button(t, rmKey, armed ? "rm?" : "rm",
         armed ? "Click again to remove" : "Remove this container",
         (cx) => { if (this.confirmed(rmKey, cx)) this.act(c, "rm", cx); }, armed ? t.blocked : null)))
       .child(this.button(t, `logs-${c.id}`, "logs", "Follow logs in a new tab (l)", () => this.openLogs(c)))
-      .when(running, (el) => el.child(this.button(t, `sh-${c.id}`, "sh", "Open a shell in a new tab (s)", () => this.openShell(c))))
-      .child(this.button(t, `inspect-${c.id}`, "i", "Inspect in a new tab (i)", () => this.openInspect(c)))
-      .child(this.button(t, `copy-${c.id}`, copied ? "✓" : "⧉", "Copy name; shift-click copies the full ID (y)",
+      .child(this.button(t, `more-${c.id}`, "⋯", open ? "Hide more actions" : "More: pause, rebuild, shell, inspect, copy",
+        (cx) => { this.rowMore = open ? null : c.id; cx.notify(); }, open ? t.foreground : null));
+  }
+
+  // The ⋯ line under a row.
+  rowMoreActions(t, c) {
+    const running = c.state === "running";
+    const build = this.rebuildable(c);
+    const buildKey = `rebuild-${c.id}`;
+    const armed = this.confirm === buildKey;
+    const copied = this.copied === c.id;
+    const what = build ? "rebuild" : "pull & recreate";
+    return h_flex().pl(14).gap(2).items_center()
+      .when(running, (el) => el.child(this.button(t, `pause-${c.id}`, "pause", "Pause: freeze its processes", (cx) => this.act(c, "pause", cx))))
+      .when(build !== null, (el) => el.child(this.button(t, buildKey, armed ? `${what}?` : what,
+        armed ? "Click again: its container is replaced" : rebuildTip(build, c.service),
+        (cx) => { if (this.confirmed(buildKey, cx)) this.rebuild(c); }, armed ? t.blocked : null)))
+      .when(running, (el) => el.child(this.button(t, `sh-${c.id}`, "shell", "Open a shell in a new tab (s)", () => this.openShell(c))))
+      .child(this.button(t, `inspect-${c.id}`, "inspect", "Inspect in a new tab (i)", () => this.openInspect(c)))
+      .child(this.button(t, `copy-${c.id}`, copied ? "copied ✓" : "copy", "Copy name; shift-click copies the full ID (y, Y)",
         (cx, e) => this.copy(c, e.modifiers.shift, cx), copied ? t.done : null));
   }
 
   statusLine(c) {
     const hint = c.state === "exited" ? exitHint(c.code, this.oom[c.id]) : null;
-    return hint ? `${c.status} · ${hint}` : c.status;
+    const status = shortStatus(c.status);
+    return hint ? `${status} · ${hint}` : status;
   }
 
   row(t, c, focused) {
@@ -924,13 +1034,17 @@ export default class Containers extends View {
     const label = c.service ?? c.name;
     const stats = running ? this.stats[c.name] : null;
     const problem = isProblem(c, this.oom[c.id]);
+    // A stop or restart key waiting for its second press.
+    const asked = this.confirm === `kstop-${c.id}` ? "x again to stop"
+      : this.confirm === `krestart-${c.id}` ? "r again to restart" : null;
 
-    return v_flex().id(`row-${c.id}`).px(10).py(5).gap(1).rounded(6)
+    return v_flex().id(`row-${c.id}`).mt(1).px(10).py(5).gap(1).rounded(6)
       .when(selected, (el) => el.bg(t.hover))
       .hover((s) => s.bg(t.hover))
       .on_hover((h, cx) => {
         this.hovered = h ? c.id : (this.hovered === c.id ? null : this.hovered);
-        if (!h && this.confirm === `rm-${c.id}`) this.confirm = null;
+        if (!h && (this.confirm === `rm-${c.id}` || this.confirm === `rebuild-${c.id}`)) this.confirm = null;
+        if (!h && this.rowMore === c.id) this.rowMore = null;
         cx.notify();
       })
       .on_click((_e, cx) => {
@@ -943,16 +1057,19 @@ export default class Containers extends View {
           ? div().flex_none().w(8).text_size(10).text_color(t.working).frames(SPINNER, 90)
           : div().id(`dot-${c.id}`).flex_none().size(8).rounded(4).bg(t[dotColor(c)])
             .tooltip(c.health ? `${c.state}, ${c.health}` : c.state))
-        .child(div().flex_1().min_w(0).truncate().text_size(12.5)
-          .text_color(running ? t.foreground : t.muted).tooltip(c.name).child(label))
-        .when(hovered && !busy, (el) => el.child(this.rowActions(t, c)))
-        .when(!hovered && !busy && Boolean(stats), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(stats)))
+        .child(div().id(`name-${c.id}`).flex_1().min_w(0).truncate().text_size(12.5)
+          .text_color(running ? t.foreground : t.muted)
+          .tooltip(`${c.name}\n${c.image}\n${c.id.slice(0, 12)}`).child(label))
+        .when(Boolean(asked), (el) => el.child(div().flex_none().text_size(11).text_color(t.blocked).child(asked)))
+        .when(!asked && hovered && !busy, (el) => el.child(this.rowActions(t, c)))
+        .when(!asked && !hovered && !busy && Boolean(stats), (el) => el.child(div().flex_none().text_size(11).text_color(t.muted).child(stats)))
         .when(Boolean(busy), (el) => el.child(div().flex_none().text_size(11).text_color(t.working).child(`${busy}…`))))
-      .child(h_flex().pl(16).gap(8).text_size(11).text_color(t.dim)
-        .child(div().flex_1().min_w(0).truncate().tooltip(c.image)
+      .child(h_flex().pl(16).gap(8).text_size(11).text_color(t.muted)
+        .child(div().id(`status-${c.id}`).flex_1().min_w(0).truncate().tooltip(`${c.status}\n${c.image}`)
           .when(problem, (el) => el.text_color(t.blocked)).child(this.statusLine(c)))
-        .when(c.ports.length > 0, (el) => el.child(h_flex().flex_none().gap(6).text_color(t.muted)
-          .children(c.ports.map((p) => this.portLink(t, c, p))))));
+        .when(c.ports.length > 0, (el) => el.child(h_flex().flex_none().gap(6).text_color(t.accent)
+          .children(c.ports.map((p) => this.portLink(t, c, p))))))
+      .when(this.rowMore === c.id && hovered && !busy, (el) => el.child(this.rowMoreActions(t, c)));
   }
 
   // Where a published port is reachable from here; null when it isn't.
@@ -972,12 +1089,18 @@ export default class Containers extends View {
   groupActions(t, g, up, info) {
     const stopped = g.items.filter((c) => c.state === "exited" || c.state === "created" || c.state === "dead").length;
     const rmKey = `grm-${g.name}`;
+    const stopKey = `gstop-${g.name}`;
+    const restartKey = `grestart-${g.name}`;
     const armed = this.confirm === rmKey;
     const open = this.moreOpen === g.name;
     return h_flex().flex_none().gap(2).items_center().font_normal()
-      .when(up > 0, (el) => el.child(this.button(t, `gstop-${g.name}`, "■", "Stop project", (cx) => this.actProject(g.name, "stop", cx))))
+      .when(up > 0, (el) => el.child(this.button(t, stopKey, this.confirm === stopKey ? "stop?" : "■",
+        this.confirm === stopKey ? `Click again to stop ${up} container${up === 1 ? "" : "s"}` : "Stop project",
+        (cx) => { if (this.confirmed(stopKey, cx)) this.actProject(g.name, "stop", cx); }, this.confirm === stopKey ? t.blocked : null)))
       .when(up < g.items.length, (el) => el.child(this.button(t, `gstart-${g.name}`, "▶", "Start project", (cx) => this.actProject(g.name, "start", cx))))
-      .child(this.button(t, `grestart-${g.name}`, "↻", "Restart project", (cx) => this.actProject(g.name, "restart", cx)))
+      .child(this.button(t, restartKey, this.confirm === restartKey ? "restart?" : "↻",
+        this.confirm === restartKey ? "Click again to restart every container of the project" : "Restart project",
+        (cx) => { if (this.confirmed(restartKey, cx)) this.actProject(g.name, "restart", cx); }, this.confirm === restartKey ? t.blocked : null))
       .when(stopped > 0, (el) => el.child(this.button(t, rmKey, armed ? "rm?" : "rm",
         armed ? `Click again to remove ${stopped} stopped` : "Remove the project's stopped containers",
         (cx) => { if (this.confirmed(rmKey, cx)) this.actProject(g.name, "rm", cx); }, armed ? t.blocked : null)))
@@ -1010,69 +1133,100 @@ export default class Containers extends View {
         (cx) => { run("tab.new", { name: g.name, folder: info.dir }); done(cx); }));
   }
 
-  group(t, g, focused) {
-    // While filtering, show every match even in a collapsed group.
-    const closed = this.collapsed[g.name] && !this.query;
+  // A project's header line.
+  groupHeader(t, e, focused) {
+    const g = e.group;
     const up = g.items.filter((c) => c.state === "running").length;
     const compose = g.name !== NO_PROJECT;
-    const info = compose ? (g.items.find((c) => c.compose)?.compose ?? this.composeProjects().get(g.name)) : null;
     const title = compose ? g.name : "standalone";
     const busy = this.busyProject[g.name];
     const showActions = compose && !busy && (this.hoveredGroup === g.name || this.moreOpen === g.name);
-    return v_flex().gap(1)
-      .child(h_flex().id(`g-${g.name}`).px(8).py(4).gap(6).items_center().rounded(4).cursor_pointer()
-        .text_size(11).font_semibold().text_color(t.muted).hover((s) => s.text_color(t.foreground))
-        .on_hover((h, cx) => {
-          this.hoveredGroup = h ? g.name : (this.hoveredGroup === g.name ? null : this.hoveredGroup);
-          if (!h && this.confirm === `grm-${g.name}`) this.confirm = null;
-          cx.notify();
-        })
-        .on_click((_e, cx) => this.toggleGroup(g.name, cx))
-        .child(div().flex_none().w(10).child(closed ? "▸" : "▾"))
-        .child(div().flex_1().min_w(0).truncate().child(title))
-        .when(showActions, (el) => el.child(this.groupActions(t, g, up, info)))
-        .when(Boolean(busy), (el) => el.child(this.spinner(t, busy)))
-        .when(!showActions && !busy, (el) => el.child(div().flex_none().text_color(t.dim).font_normal().child(`${up}/${g.items.length}`))))
-      .when(Boolean(info) && this.moreOpen === g.name, (el) => el.child(this.composeRow(t, g, info)))
-      .when(!closed, (el) => el.children(g.items.map((c) => this.row(t, c, focused))));
+    return h_flex().id(`g-${g.name}`).mt(e.first ? 0 : 8).px(8).py(4).gap(6).items_center().rounded(4).cursor_pointer()
+      .text_size(11).font_semibold().text_color(t.muted).hover((s) => s.text_color(t.foreground))
+      .when(focused && this.selected === e.key, (el) => el.bg(t.hover).text_color(t.foreground))
+      .on_hover((h, cx) => {
+        this.hoveredGroup = h ? g.name : (this.hoveredGroup === g.name ? null : this.hoveredGroup);
+        if (!h && [`grm-${g.name}`, `gstop-${g.name}`, `grestart-${g.name}`].includes(this.confirm)) this.confirm = null;
+        cx.notify();
+      })
+      .on_click((_e, cx) => this.toggleGroup(g.name, cx))
+      .child(div().flex_none().w(10).child(e.closed ? "▸" : "▾"))
+      .child(div().flex_1().min_w(0).truncate().child(title))
+      .when(showActions, (el) => el.child(this.groupActions(t, g, up, e.info)))
+      .when(Boolean(busy), (el) => el.child(this.spinner(t, busy)))
+      .when(!showActions && !busy, (el) => el.child(div().id(`gcount-${g.name}`).flex_none().text_color(t.dim).font_normal()
+        .tooltip(`${up} of ${g.items.length} running`).child(`${up}/${g.items.length}`)));
   }
 
+  // An empty list says why, with the way out.
+  empty(t, why, id, label, onClick) {
+    return h_flex().p(12).gap(8).items_center().text_size(12).text_color(t.dim)
+      .child(div().child(why))
+      .when(Boolean(id), (el) => el.child(this.button(t, id, label, label, onClick, t.accent)));
+  }
+
+  // The list's children: one element per entry of entries(), so an entry's
+  // index is its child's (select() scrolls by it).
   body(t, focused) {
     if (this.error) {
       const denied = /permission denied/i.test(this.error);
-      return v_flex().p(12).gap(6).text_size(12)
+      return [v_flex().p(12).gap(6).text_size(12)
         .child(div().text_color(t.blocked).child(denied ? "No permission to talk to Docker" : "Docker isn't reachable"))
         .child(div().text_color(t.muted).child(denied
           ? "Log out and back in so your docker group membership applies, then reopen this panel."
-          : this.error));
+          : this.error))];
     }
-    if (!this.loaded) return div().p(12).text_size(12).text_color(t.dim).child("Loading…");
-    const groups = this.groups();
-    if (groups.length === 0) {
-      const why = this.query ? "No matching containers"
-        : this.mode === "problems" ? "Nothing needs attention"
-        : this.containers.length ? "No running containers" : "No containers";
-      return div().p(12).text_size(12).text_color(t.dim).child(why);
+    if (!this.loaded) return [div().p(12).text_size(12).text_color(t.dim).child("Loading…")];
+    const entries = this.entries();
+    if (entries.length === 0) {
+      const all = (cx) => this.setMode("all", cx);
+      if (this.query) {
+        return [this.empty(t, "No matching containers", "empty-clear", "clear filter", (cx) => {
+          this.filter.set_value("");
+          this.query = "";
+          cx.notify();
+        })];
+      }
+      if (this.mode === "problems") return [this.empty(t, "Nothing needs attention", "empty-all", "show all", all)];
+      if (this.containers.length) return [this.empty(t, "No running containers", "empty-all", "show all", all)];
+      return [this.empty(t, "No containers")];
     }
-    return v_flex().gap(8).children(groups.map((g) => this.group(t, g, focused)));
+    return entries.map((e) => (e.group ? this.groupHeader(t, e, focused)
+      : e.compose ? this.composeRow(t, e.compose, e.info)
+      : this.row(t, e.row, focused)));
+  }
+
+  // What the keys do, shown by "?".
+  helpBlock(t) {
+    const keys = [
+      ["↑ ↓  j k", "move"], ["enter", "dashboard, or fold a group"], ["← →", "fold, unfold the group"],
+      ["l", "logs"], ["s", "shell"], ["i", "inspect"], ["y  Y", "copy name, full ID"],
+      ["x", "stop (press twice) or start"], ["r", "restart (press twice)"],
+      ["/", "filter"], ["esc", "clear"], ["?", "hide this"],
+    ];
+    return v_flex().id("help").flex_none().px(12).py(6).gap(1).border_t(1).border_color(t.border).text_size(11)
+      .children(keys.map(([k, what]) => h_flex().gap(8)
+        .child(div().flex_none().w(64).text_color(t.foreground).child(k))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(what))));
   }
 
   // Disk use and prune, under the list.
   footer(t) {
-    const df = this.df;
-    if (!df || this.error) return null;
-    const parts = [["Images", "Images"], ["Volumes", "Local Volumes"], ["Cache", "Build Cache"]]
+    const df = this.error ? null : this.df;
+    const parts = df ? [["Images", "Images"], ["Volumes", "Local Volumes"], ["Cache", "Build Cache"]]
       .filter(([, key]) => df[key])
-      .map(([label, key]) => `${label} ${shortSize(df[key].size)}`);
-    const tip = Object.entries(df).map(([type, d]) => `${type}: ${d.size}, ${d.reclaimable} reclaimable`).join("\n");
+      .map(([label, key]) => `${label} ${shortSize(df[key].size)}`) : [];
+    const tip = df ? Object.entries(df).map(([type, d]) => `${type}: ${d.size}, ${d.reclaimable} reclaimable`).join("\n") : "";
     const busy = this.busyGlobal.prune;
     const armed = this.confirm === "prune";
-    return h_flex().flex_none().h(26).px(12).gap(8).items_center().border_t(1).border_color(t.border).text_size(11)
+    return h_flex().flex_none().h(26).px(12).gap(4).items_center().border_t(1).border_color(t.border).text_size(11)
       .child(div().id("df").flex_1().min_w(0).truncate().text_color(t.dim).tooltip(tip).child(parts.join(" · ")))
-      .child(busy ? this.spinner(t, busy) : this.button(t, "prune", armed ? "prune?" : "prune",
+      .child(this.button(t, "help-toggle", "?", this.help ? "Hide the keys" : "Keys: what the keyboard does here (?)",
+        (cx) => { this.help = !this.help; cx.notify(); }, this.help ? t.foreground : null))
+      .when(Boolean(df), (el) => el.child(busy ? this.spinner(t, busy) : this.button(t, "prune", armed ? "prune?" : "prune",
         armed ? "Click again to prune"
           : "docker system prune: remove stopped containers, unused networks, dangling images and build cache. Volumes are kept.",
-        (cx) => { if (this.confirmed("prune", cx)) this.prune(cx); }, armed ? t.blocked : null));
+        (cx) => { if (this.confirmed("prune", cx)) this.prune(cx); }, armed ? t.blocked : null)));
   }
 
   async close(cx) {
@@ -1087,27 +1241,30 @@ export default class Containers extends View {
     const problems = this.containers.filter((c) => isProblem(c, this.oom[c.id])).length;
     const context = this.context && this.context !== "default" ? this.context : null;
     const focused = this.focus.is_focused();
-    const footer = this.footer(t);
-    const modeTip = {
-      all: "Showing all containers: click to show only running",
-      running: "Showing running only: click to show all",
-      problems: "Showing only containers that need attention: click to show all",
-    }[this.mode];
+    const counted = this.loaded && !this.error;
+    // One of three, the chosen one lit: what's shown, and what else can be.
+    const mode = (id, key, label, tip, color) => div().id(id).flex_none().px(6).py(1).rounded(4).text_size(11)
+      .text_color(this.mode === key ? (color ?? t.foreground) : (color ?? t.muted))
+      .when(this.mode === key, (el) => el.bg(t.hover).font_semibold())
+      .cursor_pointer().hover((s) => s.bg(t.hover).text_color(color ?? t.foreground))
+      .tooltip(tip)
+      .on_click((_e, cx) => { cx.stop_propagation(); this.setMode(this.mode === key && key === "problems" ? "all" : key, cx); })
+      .child(label);
     return v_flex().id("root").size_full().bg(t.chrome).text_color(t.foreground)
       .track_focus(this.focus)
       .on_key_down((e, cx) => this.onKey(e, cx))
       .child(h_flex().flex_none().h(34).px(12).gap(8).items_center().border_b(1).border_color(t.border)
         .child(div().flex_none().font_semibold().text_size(12.5).child("Containers"))
-        .child(div().flex_none().text_size(11).text_color(t.dim).child(this.loaded && !this.error ? `${running} running` : ""))
-        .when(problems > 0 && !this.error, (el) => el.child(this.button(t, "problems", `⚠ ${problems}`,
-          this.mode === "problems" ? "Show all containers"
-            : `${problems} need${problems === 1 ? "s" : ""} attention (unhealthy, restarting or failed): click to show only them`,
-          (cx) => this.setMode(this.mode === "problems" ? "all" : "problems", cx), t.blocked)))
-        .child(div().flex_1().min_w(0))
         .when(Boolean(context), (el) => el.child(div().id("context").flex_shrink(1).min_w(0).truncate().text_size(11)
           .text_color(t.working).tooltip(`docker context: ${context}`).child(context)))
-        .child(this.button(t, "toggle-mode", this.mode, modeTip,
-          (cx) => this.setMode(this.mode === "all" ? "running" : "all", cx)))
+        .child(div().flex_1().min_w(0))
+        .child(h_flex().flex_none().gap(1).items_center()
+          .child(mode("mode-all", "all", counted ? `all ${this.containers.length}` : "all", "Show every container"))
+          .child(mode("mode-running", "running", counted ? `running ${running}` : "running", "Show only running containers"))
+          .when((problems > 0 || this.mode === "problems") && !this.error, (el) => el.child(mode("problems", "problems", `⚠ ${problems}`,
+            this.mode === "problems" ? "Showing only containers that need attention: click to show all"
+              : `${problems} need${problems === 1 ? "s" : ""} attention (unhealthy, restarting or failed): click to show only them`,
+            t.blocked))))
         .child(this.button(t, "refresh", "↻", "Refresh now", (cx) => {
           this.refresh(cx, true);
           this.refreshStats(cx);
@@ -1117,7 +1274,12 @@ export default class Containers extends View {
       .child(div().flex_none().px(8).pt(6)
         .child(Input.new(this.filter).h(26).px(8).rounded(5).border_1().border_color(t.border)
           .text_size(11.5).text_color(t.foreground)))
-      .child(div().id("list").flex_1().min_h(0).overflow_y_scrollbar().p(6).child(this.body(t, focused)))
-      .when(Boolean(footer), (el) => el.child(footer));
+      .when(Boolean(this.stale) && !this.error, (el) => el.child(div().id("stale").flex_none().mx(8).mt(6).px(8).py(3).rounded(4)
+        .text_size(11).text_color(t.working).bg(tint(t.working, 0.12)).tooltip(this.stale)
+        .child("Docker didn't answer: this list may be out of date")))
+      .child(div().id("list").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll).p(6)
+        .children(this.body(t, focused)))
+      .when(this.help, (el) => el.child(this.helpBlock(t)))
+      .child(this.footer(t));
   }
 }

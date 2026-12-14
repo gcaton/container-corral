@@ -183,7 +183,7 @@ test("exits during a docker outage are reported when it answers again", async ()
   state.exec = () => ({ code: 1, stdout: "", stderr: "Cannot connect to the Docker daemon" });
   t.view.refresh(t.cx);
   await t.settle();
-  assert.ok(t.view.error);
+  assert.ok(t.view.stale);
   t.view.diffNext = true; // the outage outlasted the event history
   await load(t, [psLine({ id: "x", state: "exited", status: "Exited (2) 1 minute ago" }), psLine({ id: "y" })]);
   t.fire();
@@ -251,7 +251,7 @@ test("problems: unhealthy, restarting, failed; 137 only when out of memory", asy
   ]);
   t.view.oom.oom = true;
   t.view.setMode("problems", t.cx);
-  assert.deepEqual(t.view.visibleRows().map((c) => c.id).sort(), ["fail", "loop", "oom", "sick"]);
+  assert.deepEqual(t.view.entries().filter((e) => e.row).map((e) => e.row.id).sort(), ["fail", "loop", "oom", "sick"]);
   const { texts } = t.render();
   assert.ok(texts.includes("⚠ 4"));
 });
@@ -365,6 +365,7 @@ test("the copy button copies the name, or the ID with shift", async () => {
   const t = makeView();
   await load(t, [psLine({ id: "abc123", name: "web" })]);
   t.view.hovered = "abc123";
+  t.view.rowMore = "abc123";
   t.render();
   t.click("copy-abc123");
   assert.equal(t.cx.clipboard, "web");
@@ -390,7 +391,7 @@ test("renders every mode, a docker error and the empty states without throwing",
     t.render();
   }
   t.view.setMode("all", t.cx);
-  assert.ok(t.render().texts.includes("Exited (139) 1 minute ago · segfault"));
+  assert.ok(t.render().texts.includes("Exited (139) 1 min ago · segfault"));
 
   t.view.error = "Cannot connect to the Docker daemon";
   assert.ok(t.render().texts.includes("Docker isn't reachable"));
@@ -454,6 +455,7 @@ test("clicking a container opens its dashboard, not a logs tab", async () => {
   await t.settle();
   assert.equal(state.overlays.at(-1).key, "corral:shop-api-1");
   assert.ok(!state.runs.some((r) => r.name === "tab.new"));  state.els.get("row-a1b2").hover(true, t.cx);
+  t.view.rowMore = "a1b2"; // its ⋯ line
   assert.match(t.render().els.get("logs-a1b2").tip, /\(l\)$/, "the logs button names its key");
 });
 
@@ -492,8 +494,12 @@ test("a row offers rebuild for a service compose builds, and runs it in a tab", 
   await loadCompose(t, [psLine({ id: "a", name: "shop-api-1", labels: COMPOSE("shop", "api") })]);
   t.render();
   state.els.get("row-a").hover(true, t.cx);
+  t.view.rowMore = "a"; // its ⋯ line
   const { els } = t.render();
   assert.match(els.get("rebuild-a").tip, /^Rebuild/);
+  t.click("rebuild-a");
+  assert.equal(state.runs.length, 0, "the first click only asks");
+  assert.ok(t.render().texts.includes("rebuild?"));
   t.click("rebuild-a");
   const { name, args } = state.runs.at(-1);
   assert.equal(name, "tab.new");
@@ -512,8 +518,11 @@ test("a row offers pull & recreate for a service that uses an image", async () =
   await loadCompose(t, [psLine({ id: "w", name: "shop-web-1", labels: COMPOSE("shop", "web") })]);
   t.render();
   state.els.get("row-w").hover(true, t.cx);
+  t.view.rowMore = "w"; // its ⋯ line
   const { els } = t.render();
   assert.match(els.get("rebuild-w").tip, /^Pull & recreate/);
+  t.click("rebuild-w");
+  t.render();
   t.click("rebuild-w");
   assert.equal(state.runs.at(-1).args.name, "pull & recreate: web");
   assert.deepEqual(state.runs.at(-1).args.argv.slice(-7), ["up", "-d", "--pull", "always", "--force-recreate", "--no-deps", "web"]);
@@ -525,6 +534,7 @@ test("no rebuild without the compose files here, or for a standalone container",
   for (const id of ["a", "s"]) {
     t.render();
     state.els.get(`row-${id}`).hover(true, t.cx);
+    t.view.rowMore = id; // its ⋯ line
     assert.ok(!t.render().els.has(`rebuild-${id}`), id);
   }
 });
@@ -547,6 +557,7 @@ test("a service behind a compose profile still gets rebuild, not pull & recreate
   await t.settle();
   t.render();
   state.els.get("row-k").hover(true, t.cx);
+  t.view.rowMore = "k"; // its ⋯ line
   assert.match(t.render().els.get("rebuild-k").tip, /^Rebuild/);
 });
 
@@ -556,6 +567,7 @@ test("no rebuild for a service compose config doesn't list", async () => {
   await loadCompose(t, [psLine({ id: "g", name: "shop-ghost-1", labels: COMPOSE("shop", "ghost") })]);
   t.render();
   state.els.get("row-g").hover(true, t.cx);
+  t.view.rowMore = "g"; // its ⋯ line
   assert.ok(!t.render().els.has("rebuild-g"));
 });
 
@@ -568,6 +580,7 @@ test("containers of one project started with different compose files each get re
   for (const id of ["w", "a"]) {
     t.render();
     state.els.get(`row-${id}`).hover(true, t.cx);
+    t.view.rowMore = id; // its ⋯ line
     assert.ok(t.render().els.has(`rebuild-${id}`), id);
     state.els.get(`row-${id}`).hover(false, t.cx);
   }
@@ -575,4 +588,187 @@ test("containers of one project started with different compose files each get re
   const { texts, els } = t.render();
   assert.ok(els.has("gup-shop"));
   assert.ok(!texts.includes("Compose files aren't on this machine"));
+});
+
+// ── the list at a glance, and its controls ──────────────────────────────────
+
+const failing = () => ({ code: 1, stdout: "", stderr: "Cannot connect to the Docker daemon" });
+
+test("one failed poll keeps the list, marked stale; three in a row show the error", async () => {
+  const t = makeView();
+  await load(t, [psLine({ id: "a" })]);
+  state.exec = failing;
+  t.view.refresh(t.cx);
+  await t.settle();
+  let { texts, els } = t.render();
+  assert.ok(els.has("row-a"), "the list stays");
+  assert.ok(texts.includes("Docker didn't answer: this list may be out of date"));
+  assert.match(els.get("stale").tip, /Cannot connect/);
+  for (let i = 0; i < 2; i++) {
+    t.view.refresh(t.cx);
+    await t.settle();
+  }
+  ({ texts, els } = t.render());
+  assert.ok(texts.includes("Docker isn't reachable"));
+  assert.ok(!els.has("row-a"));
+  await load(t, [psLine({ id: "a" })]);
+  ({ texts, els } = t.render());
+  assert.ok(els.has("row-a") && !els.has("stale"), "and it recovers");
+});
+
+test("with no list yet, the first failed poll shows the error", async () => {
+  const t = makeView();
+  state.exec = failing;
+  t.view.refresh(t.cx);
+  await t.settle();
+  assert.ok(t.render().texts.includes("Docker isn't reachable"));
+});
+
+test("a hovered row shows a few buttons; the rest are behind ⋯", async () => {
+  const t = makeView();
+  await load(t, [psLine({ id: "a" }), psLine({ id: "z", state: "exited", status: "Exited (0) 2 hours ago" })]);
+  t.view.hovered = "a";
+  let { els } = t.render();
+  for (const id of ["stop-a", "restart-a", "logs-a", "more-a"]) assert.ok(els.has(id), id);
+  for (const id of ["pause-a", "sh-a", "inspect-a", "copy-a"]) assert.ok(!els.has(id), id);
+  t.click("more-a");
+  ({ els } = t.render());
+  for (const id of ["pause-a", "sh-a", "inspect-a", "copy-a"]) assert.ok(els.has(id), id);
+  els.get("row-a").hover(false, t.cx);
+  assert.equal(t.view.rowMore, null, "leaving the row shuts it");
+  t.view.hovered = "z";
+  ({ els } = t.render());
+  for (const id of ["start-z", "restart-z", "rm-z", "logs-z", "more-z"]) assert.ok(els.has(id), id);
+});
+
+test("the header's switch shows the three modes with their counts", async () => {
+  const t = makeView();
+  await load(t, [psLine({ id: "a" }), psLine({ id: "b", state: "exited", status: "Exited (2) 1 minute ago" })]);
+  let { texts, els } = t.render();
+  assert.ok(texts.includes("all 2") && texts.includes("running 1") && texts.includes("⚠ 1"));
+  t.click("mode-running");
+  assert.equal(t.view.mode, "running");
+  t.click("problems");
+  assert.equal(t.view.mode, "problems");
+  ({ els } = t.render());
+  t.click("problems");
+  assert.equal(t.view.mode, "all", "⚠ again shows all");
+  t.click("mode-all");
+  assert.equal(t.view.mode, "all");
+  assert.ok(!els.has("toggle-mode"));
+});
+
+test("stopping or restarting a whole project asks first", async () => {
+  const t = makeView();
+  await load(t, [psLine({ id: "a", labels: COMPOSE("shop", "api") })]);
+  t.view.hoveredGroup = "shop";
+  for (const [id, verb, asks] of [["gstop-shop", "stop", "stop?"], ["grestart-shop", "restart", "restart?"]]) {
+    t.render();
+    t.click(id);
+    await t.settle();
+    assert.ok(!state.execs.some((e) => e.includes(verb)), `${verb}: not yet`);
+    assert.ok(t.render().texts.includes(asks));
+    t.click(id);
+    await t.settle();
+    assert.ok(state.execs.some((e) => e.join(" ") === `docker compose -p shop ${verb}`), verb);
+  }
+});
+
+test("x and r stop and restart on a second press; x starts a stopped container at once", async () => {
+  const t = makeView({ focused: true });
+  await load(t, [psLine({ id: "a" }), psLine({ id: "z", state: "exited", status: "Exited (0) 2 hours ago" })]);
+  const ran = (what) => state.execs.some((e) => e.join(" ") === what);
+  t.view.selected = "a";
+  t.key("x");
+  await t.settle();
+  assert.ok(!ran("docker stop a"));
+  assert.ok(t.render().texts.includes("x again to stop"));
+  t.key("x");
+  await t.settle();
+  assert.ok(ran("docker stop a"));
+  t.key("r");
+  assert.ok(t.render().texts.includes("r again to restart"));
+  t.fire(); // no second press in time
+  t.key("r");
+  await t.settle();
+  assert.ok(!ran("docker restart a"), "the first press had lapsed");
+  t.key("r");
+  await t.settle();
+  assert.ok(ran("docker restart a"));
+  t.view.selected = "z";
+  t.key("x");
+  await t.settle();
+  assert.ok(ran("docker start z"));
+});
+
+test("arrows reach group headers: left folds, right and enter unfold, and the selection scrolls into view", async () => {
+  const t = makeView({ focused: true });
+  await load(t, [psLine({ id: "a", labels: COMPOSE("shop", "api") }), psLine({ id: "b", labels: COMPOSE("shop", "web") }), psLine({ id: "s" })]);
+  t.key("down");
+  assert.equal(t.view.selected, "a", "from nothing, the first row");
+  assert.deepEqual(t.view.scroll.items, [1], "the list's second child: after its header");
+  t.key("up");
+  assert.equal(t.view.selected, "\u0001shop", "then the header above it");
+  t.key("down");
+  t.key("down");
+  t.key("down");
+  assert.equal(t.view.selected, "\u0001\u0000standalone", "headers are stops on the way down");
+  t.view.selected = "b";
+  t.key("left");
+  assert.ok(t.view.collapsed.shop);
+  assert.equal(t.view.selected, "\u0001shop");
+  t.key("down");
+  assert.equal(t.view.selected, "\u0001\u0000standalone", "a folded group's rows are skipped");
+  t.key("up");
+  t.key("right");
+  assert.ok(!t.view.collapsed.shop);
+  t.key("enter");
+  assert.ok(t.view.collapsed.shop, "enter on a header folds it");
+  t.key("l");
+  assert.deepEqual(state.runs.at(-1).args.argv.slice(0, 5), ["docker", "compose", "-p", "shop", "logs"], "l on a header: the project's logs");
+});
+
+test("? shows what the keys do, from the keyboard or the footer", async () => {
+  const t = makeView({ focused: true });
+  await load(t, [psLine({ id: "a" })]);
+  assert.ok(!t.render().els.has("help"));
+  t.key("?", { key_char: "?" });
+  const { els, texts } = t.render();
+  assert.ok(els.has("help"));
+  assert.ok(texts.includes("restart (press twice)"));
+  t.key("escape");
+  assert.ok(!t.render().els.has("help"));
+  t.click("help-toggle");
+  assert.ok(t.render().els.has("help"));
+});
+
+test("a row's status uses the dashboard's units, and tooltips carry the image and docker's own words", async () => {
+  const t = makeView();
+  await load(t, [
+    psLine({ id: "a", name: "shop-api-1", image: "shop/api:1.2", status: "Up About a minute (health: starting)", labels: COMPOSE("shop", "api") }),
+    psLine({ id: "b", name: "shop-db-1", status: "Up 3 hours", labels: COMPOSE("shop", "db") }),
+    psLine({ id: "c", name: "shop-job-1", state: "exited", status: "Exited (0) 45 seconds ago", labels: COMPOSE("shop", "job") }),
+  ]);
+  const { texts, els } = t.render();
+  assert.ok(texts.includes("Up 1 min (starting)"));
+  assert.ok(texts.includes("Up 3 h"));
+  assert.ok(texts.includes("Exited (0) 45 s ago"));
+  assert.equal(els.get("name-a").tip, "shop-api-1\nshop/api:1.2\na");
+  assert.match(els.get("status-a").tip, /^Up About a minute \(health: starting\)\nshop\/api:1\.2$/);
+  assert.equal(els.get("gcount-shop").tip, "2 of 3 running");
+});
+
+test("an empty list offers the way out", async () => {
+  const t = makeView();
+  await load(t, [psLine({ id: "z", state: "exited", status: "Exited (0) 2 hours ago" })]);
+  t.view.setMode("running", t.cx);
+  assert.ok(t.render().texts.includes("No running containers"));
+  t.click("empty-all");
+  assert.equal(t.view.mode, "all");
+  t.view.filter.set_value("nothing-like-this");
+  t.view.query = "nothing-like-this";
+  assert.ok(t.render().texts.includes("No matching containers"));
+  t.click("empty-clear");
+  assert.equal(t.view.query, "");
+  assert.ok(t.render().els.has("row-z"));
 });

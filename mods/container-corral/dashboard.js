@@ -600,6 +600,7 @@ const LAST = new Map();
 // Charts scale to their own peak so changes show; CPU never below this, so a
 // near-idle container doesn't look busy. Memory's limit is in the text.
 export const CPU_FLOOR = 5;
+const CONFIRM_MS = 3000;
 const NET_FLOOR = 1000; // bytes/s: a quiet container's chart stays low
 
 const UNITS = { b: 1, kb: 1e3, mb: 1e6, gb: 1e9, tb: 1e12, kib: 2 ** 10, mib: 2 ** 20, gib: 2 ** 30, tib: 2 ** 40 };
@@ -678,6 +679,8 @@ export function parseInspect(j) {
     failingStreak: j.State?.Health?.FailingStreak ?? 0,
     lastFailure: [...(j.State?.Health?.Log ?? [])].reverse().find((l) => l.ExitCode !== 0)?.Output ?? null,
     restarts: j.RestartCount ?? 0,
+    // 0: no memory limit, and docker stats then gives the host's memory as one.
+    memLimit: j.HostConfig?.Memory ?? 0,
     image: j.Config?.Image ?? "",
     project: labels["com.docker.compose.project"] ?? null,
     service: labels["com.docker.compose.service"] ?? null,
@@ -756,6 +759,10 @@ export function chartTop(samples, key, floor) {
 }
 
 // Bar heights, 0..1, against chartTop.
+// The highest of the samples charted: what a chart's caption says.
+export function peak(samples, key) {
+  return Math.max(0, ...samples.map((s) => s[key] ?? 0));
+}
 export function sparkBars(samples, key, floor) {
   const top = chartTop(samples, key, floor);
   return samples.map((s) => (top > 0 ? (s[key] ?? 0) / top : 0));
@@ -805,6 +812,7 @@ export class Dashboard extends View {
     this.info = null;
     this.missing = false;
     this.busy = null;
+    this.confirm = null; // the control waiting for its second click
     this.host = null;
     this.polls = 0;
     this.build = null; // true: rebuild; false: pull & recreate; null: neither
@@ -899,13 +907,32 @@ export class Dashboard extends View {
     });
   }
 
+  // A control that replaces or removes the container asks once: the first
+  // click arms it, a second within CONFIRM_MS runs it.
+  confirmed(key, cx) {
+    if (this.confirm === key) {
+      this.confirm = null;
+      return true;
+    }
+    this.confirm = key;
+    cx.timer.after(CONFIRM_MS, (cx) => {
+      if (this.confirm === key) {
+        this.confirm = null;
+        cx.notify();
+      }
+    });
+    cx.notify();
+    return false;
+  }
+
   rebuild() {
     const info = this.info;
     if (this.build === null || !info?.compose) return;
     run("tab.new", rebuildTab(info.project, info.compose, info.service, this.build));
   }
 
-  act(verb, cx) {
+  // `done()` runs after a success.
+  act(verb, cx, done = null) {
     this.busy = verb;
     cx.notify();
     cx.spawn(async (cx) => {
@@ -918,6 +945,8 @@ export class Dashboard extends View {
       }
       if (err || r.code !== 0) {
         notify({ title: `Couldn't ${verb} ${this.name}`, body: errText(r, err), level: "error" });
+      } else {
+        await done?.();
       }
       this.busy = null;
       this.refreshInspect(cx);
@@ -954,7 +983,7 @@ export class Dashboard extends View {
   // A control: its press doesn't drag the window. With a color, it's tinted
   // in that color (stronger on hover); without, a quiet muted one.
   control(t, id, label, tip, onClick, color) {
-    return div().id(id).flex_none().px(8).py(2).rounded(5).text_size(11.5)
+    return div().id(id).flex_none().px(10).py(2).rounded(5).text_size(11.5)
       .text_color(color ?? t.muted)
       .when(Boolean(color), (el) => el.bg(tint(color, 0.12)).border_1().border_color(tint(color, 0.3)))
       .cursor_pointer().hover((s) => (color ? s.bg(tint(color, 0.24)) : s.bg(t.hover).text_color(t.foreground)))
@@ -973,7 +1002,7 @@ export class Dashboard extends View {
       .child(h_flex().gap(6).items_center()
         .child(div().flex_none().text_size(10).font_semibold().text_color(c).child(title))
         .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(value))
-        .when(Boolean(scale), (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(scale))))
+        .when(Boolean(scale), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(scale))))
       .child(h_flex().h(28).gap(1).items_end().overflow_hidden().rounded(2).bg(tint(c, 0.07))
         .children(bars.map((b) => div().flex_none().w(3).h(Math.max(1, Math.round(b * 28))).rounded(1).bg(c))));
   }
@@ -994,16 +1023,25 @@ export class Dashboard extends View {
     const label = info?.service ?? this.name;
     const sub = [info?.project, info?.image].filter(Boolean).join(" · ");
 
-    const actions = h_flex().flex_none().gap(2).items_center()
+    const what = this.build ? "⚒ rebuild" : "⤓ pull & recreate";
+    const armedBuild = this.confirm === "rebuild";
+    const armedRm = this.confirm === "rm";
+    const actions = h_flex().flex_none().gap(6).items_center()
       .when(Boolean(busy), (el) => el.child(div().text_size(11).text_color(t.working).child(`${busy}…`)))
       .when(!busy && startable, (el) => el.child(this.control(t, "dash-start", "▶ start", "docker start", (cx) => this.act("start", cx), t.done)))
       .when(!busy && paused, (el) => el.child(this.control(t, "dash-unpause", "▶ unpause", "docker unpause", (cx) => this.act("unpause", cx), t.done)))
       .when(!busy && running, (el) => el
-        .child(this.control(t, "dash-restart", "↻ restart", "docker restart", (cx) => this.act("restart", cx), t.working)))
+        .child(this.control(t, "dash-restart", "↻ restart", "docker restart", (cx) => this.act("restart", cx), t.working))
+        .child(this.control(t, "dash-pause", "⏸ pause", "docker pause: freeze its processes", (cx) => this.act("pause", cx), t.working)))
       .when(!busy && this.build !== null && Boolean(info?.service), (el) => el
-        .child(this.control(t, "dash-rebuild", this.build ? "⚒ rebuild" : "⤓ pull & recreate", rebuildTip(this.build, info.service), () => this.rebuild(), t.accent)))
+        .child(this.control(t, "dash-rebuild", armedBuild ? `${what}?` : what,
+          armedBuild ? "Click again: its container is replaced" : rebuildTip(this.build, info.service),
+          (cx) => { if (this.confirmed("rebuild", cx)) this.rebuild(); }, armedBuild ? t.blocked : t.accent)))
       .when(!busy && (running || info?.state === "restarting"), (el) => el
         .child(this.control(t, "dash-stop", "■ stop", "docker stop", (cx) => this.act("stop", cx), t.blocked)))
+      .when(!busy && startable, (el) => el
+        .child(this.control(t, "dash-rm", armedRm ? "rm?" : "rm", armedRm ? "Click again to remove this container (the window closes)" : "docker rm: remove this container",
+          (cx) => { if (this.confirmed("rm", cx)) this.act("rm", cx, () => closeDashboard(this.name, this.overlay)); }, armedRm ? t.blocked : null)))
       .child(this.control(t, "dash-size", "⤢", `Window size: ${SIZES[(size + 1) % SIZES.length].label} next`, (cx) => this.nextSize(cx)))
       .child(this.control(t, "dash-close", "✕", "Close (ends its logs and shell)", (cx) => {
         cx.spawn(async () => { await closeDashboard(this.name, this.overlay); });
@@ -1028,14 +1066,14 @@ export class Dashboard extends View {
     const net = netSeries(this.samples);
     const charts = h_flex().gap(16)
       .child(this.chart(t, "CPU", sparkBars(this.samples, "cpu", CPU_FLOOR), s ? `${Math.round(s.cpu)} %` : "–", "working",
-        this.samples.length ? `chart to ${Math.round(chartTop(this.samples, "cpu", CPU_FLOOR))} %` : null))
-      .child(this.chart(t, "MEM", sparkBars(this.samples, "mem", 0), s ? `${bytes(s.mem)} / ${bytes(s.limit)}` : "–", "done",
-        this.samples.length ? `chart to ${bytes(chartTop(this.samples, "mem", 0))}` : null))
-      .child(this.chart(t, "NET", sparkBars(net, "net", NET_FLOOR), rates ? `↓ ${rate(rates.rx)} ↑ ${rate(rates.tx)}` : "–", "idle",
-        rates ? `chart to ${bytes(chartTop(net, "net", NET_FLOOR))}/s` : null));
+        this.samples.length ? `peak ${Math.round(peak(this.samples, "cpu"))} %` : null))
+      .child(this.chart(t, "MEM", sparkBars(this.samples, "mem", 0), s ? (info && !info.memLimit ? `${bytes(s.mem)} · no limit` : `${bytes(s.mem)} / ${bytes(s.limit)}`) : "–", "done",
+        this.samples.length ? `peak ${bytes(peak(this.samples, "mem"))}` : null))
+      .child(this.chart(t, "NET", sparkBars(net, "net", NET_FLOOR), rates ? `↓ ${rate(rates.rx)}   ↑ ${rate(rates.tx)}` : "–", "idle",
+        rates ? `peak ${bytes(peak(net, "net"))}/s` : null));
 
     const problem = problemLine(info);
-    const facts = h_flex().gap(10).text_size(11).text_color(t.dim)
+    const facts = h_flex().gap(10).text_size(11).text_color(t.muted)
       .when(Boolean(problem), (el) => el.child(div().id("dash-problem").flex_shrink(1).min_w(0).max_w(520).truncate()
         .px(6).py(1).rounded(4).border_l(2).border_color(t[problem.level]).bg(tint(t[problem.level], 0.12))
         .text_color(t[problem.level]).tooltip(problem.tip).child(problem.text)))

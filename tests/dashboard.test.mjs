@@ -97,13 +97,14 @@ test("closing removes the heartbeat, kills only this container's terminals, clos
 const { parseStats, parseSize, parseInspect, sparkBars, chartTop, problemLine, ioRates, netSeries } = await loadModule("dashboard.js");
 import { makeDashboard } from "./helpers.mjs";
 
-function inspectJson({ status = "running", health = null, restarts = 0, startedAt = new Date(Date.now() - 3 * 3600e3).toISOString(), finishedAt = "2026-12-14T01:00:00Z", exitCode = 0, oom = false, error = "", checks = [], streak = 0, ports = {}, labels = {} } = {}) {
+function inspectJson({ status = "running", health = null, restarts = 0, startedAt = new Date(Date.now() - 3 * 3600e3).toISOString(), finishedAt = "2026-12-14T01:00:00Z", exitCode = 0, oom = false, error = "", checks = [], streak = 0, ports = {}, labels = {}, memory = 536870912 } = {}) {
   return JSON.stringify([{
     Name: "/shop-api-1",
     RestartCount: restarts,
     State: { Status: status, Running: status === "running", StartedAt: startedAt, FinishedAt: finishedAt, ExitCode: exitCode, OOMKilled: oom, Error: error,
       ...(health ? { Health: { Status: health, FailingStreak: streak, Log: checks.map(([code, out]) => ({ ExitCode: code, Output: out })) } } : {}) },
     Config: { Image: "shop/api:1.2", Labels: labels },
+    HostConfig: { Memory: memory },
     NetworkSettings: { Ports: ports },
   }]);
 }
@@ -161,14 +162,17 @@ test("sparklines scale to their peak with headroom, above a floor", () => {
   assert.deepEqual(sparkBars([{ mem: 0 }], "mem", 0), [0]);
 });
 
-test("each chart says what its top is", async () => {
+test("each chart says its peak, and memory without a limit says so instead of the host's", async () => {
   const t = await makeDashboard({ dashboard: "scale-api-1", tab: "logs" });
-  fakeDocker({ stats: STATS("2.00%", "20MB / 101GB") });
+  fakeDocker({ info: inspectJson({ memory: 0 }), stats: STATS("2.00%", "20MB / 101GB") });
+  t.view.refreshInspect(t.cx);
   t.view.poll(t.cx);
   await t.settle();
   const all = t.render().texts.join("\n");
-  assert.match(all, /chart to 5 %/);
-  assert.match(all, /chart to 25 MB/);
+  assert.match(all, /peak 2 %/);
+  assert.match(all, /peak 20 MB/);
+  assert.match(all, /20 MB · no limit/);
+  assert.doesNotMatch(all, /101 GB/);
 });
 
 test("a tab whose script changed (a mod update) gets a new terminal, and the old one ends", async () => {
@@ -287,6 +291,39 @@ test("maskSecrets hides the argument after a secret-named flag", async () => {
   assert.equal(maskSecrets("--password=x --token-file /run/t my-token is --pass --verbose"), "--password=•••• --token-file /run/t my-token is --pass --verbose");
 });
 
+test("a running container can be paused from the dashboard", async () => {
+  const t = await makeDashboard({ dashboard: "shop-api-1", tab: "logs" });
+  fakeDocker();
+  t.view.refreshInspect(t.cx);
+  await t.settle();
+  t.render();
+  t.click("dash-pause");
+  await t.settle();
+  assert.ok(state.execs.some((e) => e.join(" ") === "docker pause shop-api-1"));
+});
+
+test("a stopped container can be removed: it asks first, then closes the window", async () => {
+  const t = await makeDashboard({ dashboard: "shop-api-1", tab: "logs", overlay: "o7" });
+  fakeDocker({ info: inspectJson({ status: "exited", exitCode: 0 }) });
+  state.hc = fakeHc();
+  t.view.refreshInspect(t.cx);
+  await t.settle();
+  t.render();
+  const ran = () => state.execs.some((e) => e.join(" ") === "docker rm shop-api-1");
+  t.click("dash-rm");
+  await t.settle();
+  assert.ok(!ran(), "the first click only asks");
+  assert.ok(t.render().texts.includes("rm?"));
+  t.click("dash-rm");
+  await t.settle();
+  assert.ok(ran());
+  assert.deepEqual(state.closed, ["o7"], "its window closes");
+  fakeDocker();
+  t.view.refreshInspect(t.cx);
+  await t.settle();
+  assert.ok(!t.render().els.has("dash-rm"), "not offered while it runs");
+});
+
 test("start runs docker start by name and inspects again", async () => {
   const t = await makeDashboard({ dashboard: "shop-api-1", tab: "logs" });
   fakeDocker({ info: inspectJson({ status: "exited" }) });
@@ -399,6 +436,9 @@ test("the dashboard offers rebuild for a compose service whose files are here", 
   await t.settle();
   const { els } = t.render();
   assert.ok(els.has("dash-rebuild"));
+  t.click("dash-rebuild");
+  assert.equal(state.runs.length, 0, "the first click only asks");
+  assert.ok(t.render().texts.includes("⚒ rebuild?"));
   t.click("dash-rebuild");
   assert.equal(state.runs.at(-1).args.name, "rebuild: api");
   assert.deepEqual(state.runs.at(-1).args.argv.slice(-6), ["up", "-d", "--build", "--force-recreate", "--no-deps", "api"]);
@@ -573,7 +613,7 @@ test("the header shows rates and a network chart", async () => {
   t.view.latest = parseStats(STATS());
   const all = t.render().texts.join("\n");
   assert.match(all, /NET/);
-  assert.match(all, /↓ 10 kB\/s ↑ 200 B\/s/);
+  assert.match(all, /↓ 10 kB\/s {3}↑ 200 B\/s/);
   assert.match(all, /disk r 0 B\/s w 1.0 kB\/s/);
   assert.doesNotMatch(all, /net 1.2MB/, "totals are gone");
 });
