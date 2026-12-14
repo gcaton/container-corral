@@ -5,6 +5,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { exec, theme, run, notify, window, checking, readTextFile, nextCommand } from "herdr";
+import { STATE_COLOR, parsePorts, remoteHost, dotColor, loadJSON, errText, portUrl } from "./common.js";
 
 const POLL_MS = 4000;
 const STATS_MS = 10000;
@@ -37,16 +38,6 @@ const EXIT_MAX_WAIT_MS = 30000;
 const NO_PROJECT = "\u0000standalone";
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-// docker's State → a theme status color.
-const STATE_COLOR = {
-  running: "done",
-  restarting: "working",
-  paused: "working",
-  created: "idle",
-  exited: "dim",
-  removing: "working",
-  dead: "blocked",
-};
 
 // `docker ps` joins labels with commas, and some values (compose's
 // config_files, depends_on) are comma lists themselves: a piece without "="
@@ -66,30 +57,7 @@ function parseLabels(text) {
   return labels;
 }
 
-// "0.0.0.0:8080->80/tcp, [::]:8080->80/tcp, 127.0.0.1:9000-9001->9000-9001/tcp"
-// → [{ ip: "0.0.0.0", host: "8080", label: "8080→80", tcp: true }, …]
-function parsePorts(text) {
-  const seen = new Map();
-  for (const part of (text ?? "").split(",")) {
-    const m = /^\s*(?:(.*):)?(\d+)(?:-(\d+))?->(\d+)(?:-(\d+))?\/(tcp|udp|sctp)\s*$/.exec(part);
-    if (!m) continue; // exposed but not published, e.g. "80/tcp"
-    const [, ip, h1, h2, c1, c2, proto] = m;
-    const tcp = proto === "tcp";
-    const range = `${h2 ? `${h1}-${h2}` : h1}→${c2 ? `${c1}-${c2}` : c1}`;
-    const label = tcp ? range : `${range}/${proto}`;
-    const tls = c1 === "443" || c1 === "8443";
-    if (!seen.has(label)) seen.set(label, { ip: ip ?? "", host: h1, label, tcp, tls });
-  }
-  return [...seen.values()];
-}
 
-// The host part of a docker endpoint, or null when the daemon is on this machine.
-// "ssh://me@box:22" → "box", "tcp://10.0.0.5:2376" → "10.0.0.5", "unix:///…" → null
-function remoteHost(endpoint) {
-  const m = /^(?:ssh|tcp|https?):\/\/(?:[^@/]*@)?(\[[^\]]+\]|[^:/]+)/.exec(endpoint ?? "");
-  if (!m || m[1] === "localhost" || m[1] === "127.0.0.1" || m[1] === "[::1]") return null;
-  return m[1];
-}
 
 // "Up 2 minutes (unhealthy)" → "unhealthy"; null when there's no healthcheck.
 function parseHealth(status) {
@@ -141,12 +109,6 @@ function splitList(text) {
   return (text ?? "").split(",").filter(Boolean);
 }
 
-// Dot color: health overrides plain "running" when a healthcheck exists.
-function dotColor(c) {
-  if (c.state === "running" && c.health === "unhealthy") return "blocked";
-  if (c.state === "running" && c.health === "starting") return "working";
-  return STATE_COLOR[c.state] ?? "unknown";
-}
 
 function parse(stdout) {
   return stdout
@@ -215,21 +177,11 @@ function shortSize(size) {
   return `${n >= 10 ? Math.round(n) : Math.round(n * 10) / 10}${m[2]}`;
 }
 
-function loadJSON(key, fallback) {
-  try {
-    return JSON.parse(localStorage.getItem(key) ?? "null") ?? fallback;
-  } catch {
-    return fallback;
-  }
-}
 
 function composeKey(project, info) {
   return `${project}\n${info.files.join(",")}`;
 }
 
-function errText(r, e) {
-  return e ? String(e?.message ?? e) : r.stderr.trim() || `exited with ${r.code}`;
-}
 
 export default class Containers extends View {
   init(_props, cx) {
@@ -934,16 +886,7 @@ export default class Containers extends View {
 
   // Where a published port is reachable from here; null when it isn't.
   portUrl(p) {
-    const any = !p.ip || p.ip === "0.0.0.0" || p.ip === "::" || p.ip === "[::]";
-    const loopback = /^(127\.|::1$|\[::1\]$|localhost$)/.test(p.ip);
-    let host;
-    if (this.host) {
-      if (loopback) return null; // bound to the remote machine's loopback
-      host = any ? this.host : p.ip;
-    } else {
-      host = any || loopback ? "localhost" : p.ip;
-    }
-    return `${p.tls ? "https" : "http"}://${host}:${p.host}`;
+    return portUrl(p, this.host);
   }
 
   portLink(t, c, p) {

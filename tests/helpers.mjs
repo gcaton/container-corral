@@ -1,17 +1,26 @@
 // Loads main.js against tests/stub.mjs and builds views with a fake Context.
 
-import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdtempSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { state, reset } from "./stub.mjs";
 
 const stubUrl = new URL("./stub.mjs", import.meta.url).href;
-const source = readFileSync(new URL("../mods/container-corral/main.js", import.meta.url), "utf8")
-  .replace(/from "(gpui-kit|gpui-base|herdr)"/g, `from "${stubUrl}"`);
-const file = join(mkdtempSync(join(tmpdir(), "container-corral-")), "main.mjs");
-writeFileSync(file, source);
-const { default: Containers } = await import(pathToFileURL(file).href);
+const modDir = new URL("../mods/container-corral/", import.meta.url);
+const dir = mkdtempSync(join(tmpdir(), "container-corral-"));
+// Every module of the mod, imports of Herdr's modules pointed at the stub.
+for (const name of readdirSync(modDir).filter((f) => f.endsWith(".js"))) {
+  const source = readFileSync(new URL(name, modDir), "utf8")
+    .replace(/from "(gpui-kit|gpui-base|herdr)"/g, `from "${stubUrl}"`);
+  writeFileSync(join(dir, name), source);
+}
+const { default: Containers } = await import(pathToFileURL(join(dir, "main.js")).href);
+
+// Imports another of the mod's files, e.g. "dashboard.js".
+export function loadModule(name) {
+  return import(pathToFileURL(join(dir, name)).href);
+}
 
 export { state };
 

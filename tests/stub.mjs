@@ -12,6 +12,10 @@ export const state = {
   execs: [], // exec() calls
   exec: () => ({ code: 0, stdout: "", stderr: "" }),
   files: new Set(), // paths readTextFile finds
+  hcs: [], // hc() calls
+  hc: () => ({ code: 0, stdout: "", stderr: "" }),
+  overlays: [], // openOverlay() specs
+  closed: [], // closeOverlay() ids
 };
 
 export function reset() {
@@ -23,6 +27,10 @@ export function reset() {
   state.execs.length = 0;
   state.exec = () => ({ code: 0, stdout: "", stderr: "" });
   state.files.clear();
+  state.hcs.length = 0;
+  state.hc = () => ({ code: 0, stdout: "", stderr: "" });
+  state.overlays.length = 0;
+  state.closed.length = 0;
 }
 
 function element() {
@@ -70,6 +78,13 @@ export const exec = async (cmd, args, opts) => {
   state.execs.push([cmd, ...args]);
   return state.exec(cmd, args, opts);
 };
+export const hc = async (args) => {
+  state.hcs.push(args);
+  return state.hc(args);
+};
+export const openOverlay = (spec) => { state.overlays.push(spec); return `o${state.overlays.length}`; };
+export const closeOverlay = (id) => { state.closed.push(id); return null; };
+export const appHome = () => "/app";
 export const theme = () => new Proxy({}, { get: (_t, k) => String(k) });
 export const run = (name, args) => { state.runs.push({ name, args }); return null; };
 export const notify = (n) => { state.notes.push(n); return String(state.notes.length); };
