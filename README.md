@@ -2,11 +2,12 @@
 
 A [Herdr](https://herdr.dev) side panel that lists your Docker containers live, grouped by compose project.
 
-![Containers panel](preview.png)
+![The panel, and a container's dashboard](preview.png)
 
+- **Click a container for its dashboard**: a floating window with its state, health, uptime, image, ports and restart count, live CPU and memory charts, net/block I/O and PIDs, start/stop/restart, and tabs for **Logs**, **Shell**, **Processes** and **Inspect**. Each tab is a real terminal under the header. Logs keeps following when the container stops, restarts or is recreated by compose; it waits and picks it up again. One window per container (open several), remembered where you drop it; **✕** closes it and ends its terminals.
 - Coloured dot per state (running / restarting / paused / exited / dead, red when unhealthy), uptime, CPU and memory, and published ports. Click a port to open it, on the remote host when the docker context points at one.
 - Exited containers show what their code usually means (137 killed / out of memory, 139 segfault, …).
-- Hover a row: **■/▶** stop/start, **⏸** pause, **↻** restart, **rm** (click twice), **logs** (`docker logs -f` in a new tab), **sh** (shell via `docker exec -it`, bash if present), **i** inspect, **⧉** copy the name (shift-click: full ID).
+- Hover a row: **■/▶** stop/start, **⏸** pause, **↻** restart, **rm** (click twice), **logs** (`docker logs -f` in a new Herdr tab), **sh** (shell via `docker exec -it`, bash if present), **i** inspect, **⧉** copy the name (shift-click: full ID).
 - Hover a project header: stop/start/restart the whole project, remove its stopped containers, follow its logs. **⋯** opens `up`, `pull`, `down` (click twice) and `folder`, which run compose with the project's own files in a new tab, when those files are on this machine.
 - Header: a **⚠ N** count of containers that need attention (unhealthy, restarting, dead, exited with an error; 137 only when it was out of memory); click it to show only those. `all` / `running` toggle, docker context name, manual refresh.
 - Filter box for name, image or project.
@@ -16,7 +17,7 @@ A [Herdr](https://herdr.dev) side panel that lists your Docker containers live, 
 
 ### Keys
 
-With the panel focused: `/` filter, `↓`/`j` and `↑`/`k` move, `enter` logs, `s` shell, `i` inspect, `y` copy name (`Y` the ID), `esc` clear. In the filter, `enter` or `↓` jumps to the list and `esc` clears it. Stopping, restarting and removing stay on the mouse.
+With the panel focused: `/` filter, `↓`/`j` and `↑`/`k` move, `enter` the dashboard, `l` logs in a tab, `s` shell, `i` inspect, `y` copy name (`Y` the ID), `esc` clear. In the filter, `enter` or `↓` jumps to the list and `esc` clears it. Stopping, restarting and removing stay on the mouse.
 
 ## Install
 
@@ -44,7 +45,7 @@ Tested on Linux with herdr-app 0.1.21. The shell, inspect and compose tabs run `
 
 ### What it runs
 
-It runs `docker` commands (listing, stats, events, disk usage, and the actions you click), opens tabs running `docker logs`/`exec`/`inspect`/`compose`, and opens port URLs in your browser. It reads the compose files named in your containers' labels only to check they exist on this machine. It makes no network requests of its own and sends nothing anywhere.
+It runs `docker` commands (listing, stats, events, disk usage, and the actions you click), opens tabs running `docker logs`/`exec`/`inspect`/`compose`, and opens port URLs in your browser. A dashboard starts its tabs' terminals with Herdr's `hc` (named `corral-<hash>-<tab>`, no Herdr tab of their own) and keeps a heartbeat file in `~/.config/herdr-app/cache/container-corral/` while it's open; each terminal ends itself within about 20 s of the heartbeat stopping, so a window closed any way leaves nothing running. While a dashboard is open it runs `docker stats` for that container every 2 s; its last 60 samples are kept in memory until Herdr restarts. It reads the compose files named in your containers' labels only to check they exist on this machine. It makes no network requests of its own and sends nothing anywhere.
 
 ## Developing
 
@@ -52,9 +53,9 @@ It runs `docker` commands (listing, stats, events, disk usage, and the actions y
 ./install.sh
 ```
 
-This copies `mods/container-corral/` to `~/.config/herdr-app/mods/container-corral` and runs `herdr-app check`. Re-run it after every edit: Herdr hot-reloads the copy, but it doesn't watch a symlinked folder.
+This copies `mods/container-corral/` (its `.js` files and `mod.json`) to `~/.config/herdr-app/mods/container-corral` and runs `herdr-app check`. Re-run it after every edit: Herdr hot-reloads the copy, but it doesn't watch a symlinked folder.
 
-Tests: `node --test 'tests/*.test.mjs'` (Node 22 or later). They run `main.js` against stand-ins for Herdr's modules, so also run `./install.sh` to check it in Herdr itself.
+Tests: `node --test 'tests/*.test.mjs'` (Node 22 or later). They run the mod's modules against stand-ins for Herdr's (and the dashboard's terminal scripts under `sh` against a fake `docker`), so also run `./install.sh` to check it in Herdr itself.
 
 `RECIPE.md` describes the mod for an agent to rebuild it from scratch; keep it in step with the code, and retake `preview.png` when the look changes.
 

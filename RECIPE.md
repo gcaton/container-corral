@@ -1,6 +1,6 @@
 # Container Corral
 
-A panel docked on the right that lists this machine's Docker containers live, grouped by compose project. Each row shows a coloured status dot, the service name, uptime or exit status, CPU and memory, and published ports you can click. Hovering a row or project shows buttons to stop, start, restart, remove, follow logs or open a shell, and notifications report containers that crash, keep crashing or turn unhealthy.
+A panel docked on the right that lists this machine's Docker containers live, grouped by compose project. Each row shows a coloured status dot, the service name, uptime or exit status, CPU and memory, and published ports you can click. Hovering a row or project shows buttons to stop, start, restart, remove, follow logs or open a shell, and notifications report containers that crash, keep crashing or turn unhealthy. Clicking a container opens its dashboard: a floating window with live CPU and memory charts and the container's facts over a real terminal, with tabs for logs, shell, processes and inspect.
 
 ![Container Corral](preview.png)
 
@@ -17,15 +17,31 @@ The panel is 320px wide on the `chrome` background, in four parts from top to bo
 
 Dot colours (theme status keys): running → `done`; restarting or paused → `working`; created → `idle`; exited → `dim`; dead → `blocked`. A healthcheck overrides running: unhealthy → `blocked`, starting → `working`.
 
+**The dashboard** is a Herdr window (760×520), split into a 150px header (this mod) over a terminal. The header is on the `chrome` background with a `border` line below it, padded 12px, in four rows:
+
+1. The status dot, the service (or container) name (13px, semibold), "project · image" in `dim`, then on the right the status ("Up 3 h (healthy)", "Exited (137)", or "not found, waiting" in `blocked`), the actions (▶ start in `done` when stopped; ↻ restart and ■ stop when running; "verb…" in `working` while one runs) and ✕.
+2. Two charts side by side, "CPU 4 %" and "MEM 220 MB / 537 MB": a 28px-tall strip of up to 60 bars, 3px wide with a 1px gap, bottom-aligned, CPU in `working` and memory in `done`. Each scales to its own peak (CPU never below 5 %), so changes show; memory's limit is in the text.
+3. Ports (links, like the panel's), "restarts N", "net …", "block …", "pids N", 11px in `dim`.
+4. The tabs Logs · Shell · Processes · Inspect (11.5px); the active one has the `hover` background and `foreground` text.
+
 ## How it behaves
 
 - **Live data.** The list refreshes every 4 s and stats every 10 s. Disk use refreshes every 60 s. All polling pauses while the Herdr window is hidden (exits from that gap are reported when it returns) and stops while the panel's layout block is hidden (nothing is reported for that time; the panel starts fresh when shown).
-- **Clicking a row** follows its logs in a new tab (`docker logs -f --tail 300`).
+- **Clicking a row** (or `enter`) opens that container's dashboard; reopening one already open brings it back to Logs.
+- **The dashboard**:
+  - samples `docker stats` every 2 s and `docker inspect` every 6 s (and after an action, and while the container is missing). Samples survive a tab switch and reopening (until Herdr restarts).
+  - follows the container by name, so it carries on when compose recreates the container with a new id.
+  - each tab is a terminal of its own, started the first time the tab is shown and kept while the window is open, so a shell session and the logs' scrollback survive switching back:
+    - Logs: `docker logs -f --tail 300`. When the container stops, prints a dim "— container stopped, waiting for it to start —", waits for one with that name to run, then follows again from when it stopped, with nothing repeated.
+    - Shell: bash if the image has it, else sh; when it exits (or the container isn't running) it waits for Enter to start another.
+    - Processes: `docker top`, every 2 s.
+    - Inspect: `docker inspect` in `$PAGER` (else `less`); quitting it offers to show it again.
+  - none of the terminals ends by itself, so the window never closes on its own. ✕ ends them and closes the window. Closed any other way (a layout switch closes every window), they end themselves within about 20 s.
 - **Hovering a row** puts these buttons where the stats were:
   - running: ■ stop, ⏸ pause
   - paused: ▶ unpause
   - stopped: ▶ start, `rm`
-  - always: ↻ restart, `logs`, `i` (inspect in a pager tab), ⧉ (copy the name; shift-click copies the full ID; shows ✓ for 1.5 s)
+  - always: ↻ restart, `logs` (a Herdr tab following them), `i` (inspect in a pager tab), ⧉ (copy the name; shift-click copies the full ID; shows ✓ for 1.5 s)
   - running only: `sh` (a shell tab, bash if the image has it)
 
   While an action runs, a braille spinner replaces the dot and shows "verb…".
@@ -43,20 +59,20 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
 - **Keys** (with the panel focused; `focusable` lets `pane.go` move onto it):
   - `/` focuses the filter
   - `j`/`k` or ↓/↑ move the selection; the selected row shows its buttons
-  - `enter` opens logs, `s` a shell, `i` inspect, `y` copies the name (shift: the ID)
+  - `enter` opens the dashboard, `l` logs in a tab, `s` a shell, `i` inspect, `y` copies the name (shift: the ID)
   - `esc` clears the selection and the filter
 
   In the filter, `enter` or ↓ jumps to the list and `esc` clears it.
 - **Errors**: if docker can't be reached, the list shows "Docker isn't reachable" in `blocked` and the error text. "Permission denied" gets a hint about docker group membership.
-- **Saved settings**: the mode and collapsed groups are kept in `localStorage`.
+- **Saved settings**: the mode and collapsed groups are kept in `localStorage`. Each dashboard's last 60 samples are kept in a module-level map.
 
 ## Built from
 
-- One view class in `mods/container-corral/main.js`. `mod.json`: `place: right`, `size: 320`, `focusable: true`, and a palette entry "Docker containers" (`mod.open`).
+- The panel's view class in `mods/container-corral/main.js`; the dashboard in `dashboard.js`; helpers both use in `common.js`. Given `dashboard` in `props()`, `main.js`'s view becomes the dashboard header. `mod.json`: `place: right`, `size: 320`, `focusable: true`, and a palette entry "Docker containers" (`mod.open`).
 - Imports:
   - `gpui-kit`: `View`, `div`
   - `gpui-base`: `v_flex`, `h_flex`, `InputState`, `Input`
-  - `herdr`: `exec`, `theme`, `run`, `notify`, `window`, `checking`, `readTextFile`, `nextCommand`
+  - `herdr`: `exec`, `theme`, `run`, `notify`, `window`, `checking`, `readTextFile`, `nextCommand`, `props`, and for the dashboard `hc`, `openOverlay`, `closeOverlay`, `appHome`
 - Programs it runs (all `docker`, through `exec` with argument arrays):
   - `ps -a --no-trunc --format '{{json .}}'`
   - `stats --no-stream`
@@ -66,7 +82,11 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
   - `start|stop|restart|pause|unpause|rm <id>`
   - `compose -p <project> start|stop|restart|rm -f|logs`
   - `system prune -f`
+  - for an open dashboard: `stats --no-stream --format '{{json .}}' <name>`, `inspect <name>`, `start|stop|restart <name>`
 - Tabs it opens with `run("tab.new", { name, argv | folder })`: logs, `exec -it … sh -c 'command -v bash && exec bash || exec sh'`, `inspect | $PAGER`, and compose `up -d`/`pull`/`down`. The compose commands pass `--project-directory`, every `-f` and `--env-file` taken from the containers' compose labels.
+- The dashboard window: `openOverlay({ kind: "window", key: "corral:<name>", width: 760, height: 520, layout: { type: "column", children: [ { type: "block", size: { px: 150 }, content: { mod: "container-corral", props: { dashboard: <name>, tab } } }, { type: "block", content: { terminal: <address> } } ] } })`. Switching tabs opens the same key again with the tab's terminal.
+- The tabs' terminals: `hc(["run", "--bg", "--json", "--no-parent", "--rm", "--name", "corral-<fnv1a-32 of the name, 8 hex>-<logs|shell|top|inspect>", "--", "sh", "-c", <wrapper>, "sh", <heartbeat file>, <name>])`, found again with `hc(["ls", "--json"])` by name, ended with `hc(["kill", <address>])`.
+- The heartbeat: `<appHome()>/cache/container-corral/<hash>.alive`, created (`touch`) when a dashboard opens, refreshed (`touch -c`) every 3 s by its header, removed by ✕. Each wrapper starts a background loop that, every 3 s, runs `kill -TERM 0` (its whole process group) once the file is missing or more than 20 s old.
 - It reads the compose files named in those labels, outside its own folder, only to check that they exist. It opens port URLs with `cx.open_url`. It makes no network requests of its own.
 
 ## Watch out
@@ -76,10 +96,15 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
 - The daemon keeps only about 250 events. After a gap over 60 s (window hidden), compare the old and new container lists instead.
 - `docker stop` on a process that ignores SIGTERM leaves exit 137. Docker sends `kill 15`, `kill 9`, `stop`, then `die`: treat a `die` within 15 s of a `stop` as requested.
 - Docker's restart backoff resets after 10 s of uptime, so a slow crash loop exits only every half minute or so. Count exits over 10 minutes, not one.
-- Interactive elements need stable ids (`row-<id>`, `stop-<id>`, `g-<project>` …). Buttons must call `cx.stop_propagation()`, or the row's click opens logs as well.
+- Interactive elements need stable ids (`row-<id>`, `stop-<id>`, `g-<project>` …). Buttons must call `cx.stop_propagation()`, or the row's click opens the dashboard as well.
 - Don't call `setBadge`: Herdr owns the app badge. Don't use `cx.bind_keys`: its bindings apply to the whole app.
 - Herdr keeps a hidden layout block's view and timers running but stops calling its `render()`. Treat "not rendered for 12 s" as hidden and skip polling, and call `cx.notify()` from the timer so that being shown again triggers a render. While the window is hidden nothing renders either, so don't mistake that for the panel being hidden.
 - Under `herdr-app check`, `checking()` is true: skip polling, `exec` and the `nextCommand` loop.
+- Herdr passes `init()` no props: read a layout block's or window's props with `props()`.
+- A window with a terminal block closes itself when that terminal ends, so the tab wrappers must never end on their own (a stopped container, an exited shell, a quit pager).
+- Herdr rebuilds the header on every tab switch (and calls its `close`), so keep nothing in it that must survive: terminals are found by name, samples are in a module-level map (Herdr shares a module between copies), and `close` must not end anything. Not `localStorage`: views share it only when their mod and props match, and each tab has its own props.
+- A terminal swapped out of a window keeps running; and a timed heartbeat that recreates the file would undo ✕, so only opening may create it.
+- In a non-interactive `sh`, background jobs get `/dev/null` as stdin: run the shell in the foreground and the heartbeat watch in the background, not the other way round.
 - Built and tested on Linux with herdr-app 0.1.21; the tabs need `sh` (and `less` or `$PAGER`), so not Windows.
 - It assumes `docker` (with compose v2) is on PATH; Podman's docker shim mostly works. It doesn't virtualise long lists.
 
@@ -92,5 +117,8 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
 - `--health-cmd false --health-interval 2s` turns the dot red, raises ⚠ 1 and sends one "is unhealthy" notification.
 - `-p 8000-8002:8000-8002` shows as `8000-8002→8000-8002`; clicking a port opens the browser.
 - On a compose project whose files exist here, ⋯ → `up` opens a tab running `docker compose … up -d` that stays open until Enter.
-- `/`, typing, `enter`, `j`/`k`, `enter` open the logs of the selected row.
+- `/`, typing, `enter`, `j`/`k`, `enter` open the dashboard of the selected row; `l` opens its logs in a tab.
+- Clicking a running container opens its dashboard: the charts fill within 10 s, every tab shows its terminal, and the shell takes input.
+- With Logs showing, `docker stop` then `docker start` keeps the window open, prints the waiting line, and resumes with nothing repeated; `compose up -d --force-recreate` does the same.
+- ✕ closes the window, and `hc ls` then lists no `corral-*` terminals.
 - `herdr-app check mods/container-corral` passes.
