@@ -112,7 +112,9 @@ done
 `,
   inspect: `# A readable summary (the Go template below), tidied by awk: bold headings,
 # "(none)" for empty sections, a port's IPv6 twin dropped, values of
-# secret-looking variables masked, compose's own labels folded into a count.
+# secret-looking variables masked, and on every line secret-looking key=value
+# pairs (connection strings) and passwords in URLs; compose's own labels
+# folded into a count.
 tpl='{{.Name}}  {{printf "%.12s" .Id}}
   image      {{.Config.Image}}
   state      {{.State.Status}}{{with .State.Health}} ({{.Status}}){{end}}, started {{.State.StartedAt}}
@@ -142,6 +144,24 @@ HEALTH
 {{end}}
 '
 tidy='
+  BEGIN {
+    q = sprintf("%c", 39)
+    kv = "(password|passwd|pwd|secret|token|api_?key|access_?key)[^=;&,\\" \\t" q "]*=[^;&,\\" \\t" q "]*"
+    url = "://[^:/@ \\t]+:[^@/ \\t]+@"
+  }
+  function mask(s,   out, m, e) {
+    out = ""
+    while (match(tolower(s), kv)) {
+      m = substr(s, RSTART, RLENGTH); e = index(m, "=")
+      out = out substr(s, 1, RSTART + e - 1) "••••"; s = substr(s, RSTART + RLENGTH)
+    }
+    s = out s; out = ""
+    while (match(s, url)) {
+      m = substr(s, RSTART, RLENGTH); e = index(substr(m, 4), ":")
+      out = out substr(s, 1, RSTART + 2 + e) "••••@"; s = substr(s, RSTART + RLENGTH)
+    }
+    return out s
+  }
   function head(s) { if (sec != "" && !n) print "  (none)"; if (sec == "LABELS" && hidden) printf "  \\033[2m+ %d com.docker.compose.* labels\\033[0m\\n", hidden; print ""; printf "\\033[1m%s\\033[0m\\n", s; sec = s; n = 0; hidden = 0 }
   NR == 1 { sub(/^\\//, ""); printf "\\033[1m%s\\033[0m\\n", $0; next }
   /^[A-Z]+$/ { head($0); next }
@@ -152,7 +172,7 @@ tidy='
     if (toupper(name) ~ /PASS|SECRET|TOKEN|KEY|CREDENTIAL|PRIVATE/) { print substr($0, 1, i) "••••"; n++; next }
   }
   sec == "LABELS" && /^  com\\.docker\\.compose\\./ { hidden++; next }
-  { print; if (sec != "") n++ }
+  { print mask($0); if (sec != "") n++ }
   END { head("") }
 '
 while :; do

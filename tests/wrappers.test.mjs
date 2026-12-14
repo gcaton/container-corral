@@ -250,6 +250,10 @@ test("inspect shows a readable summary: secrets masked, compose labels folded, p
   assert.match(out, /DB_PASSWORD=••••/);
   assert.match(out, /API_KEY=••••/);
   assert.doesNotMatch(out, /hunter2|abc123/);
+  assert.match(out, /Username=app;Password=••••;Port=5432/, "secrets inside connection strings");
+  assert.match(out, /postgres:\/\/app:••••@db:5432\/shop/, "passwords in URLs");
+  assert.match(out, /User Id=sa;pwd=••••'/, "and in the command line");
+  assert.doesNotMatch(out, /hunter[345]/);
   assert.match(out, /LOG_LEVEL=info/);
   assert.match(out, /herdr\.demo=1/);
   assert.doesNotMatch(out, /com\.docker\.compose\.config-hash/);
