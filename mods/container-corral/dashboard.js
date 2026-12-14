@@ -41,6 +41,30 @@ export function heartbeatPath(name) {
   return `${appHome()}/cache/container-corral/${hashName(name)}.alive`;
 }
 
+// awk (run with LC_ALL=C, so it works in bytes): wraps each line at the
+// terminal's width itself, continuation lines indented behind a dim ↳, so a
+// long entry reads as one block instead of its tail looking like a new line.
+// The width is read from file wf for every line (a poller keeps it current,
+// so a resized window wraps right) or fixed by cols; unknown, lines pass as
+// they are. Colour codes don't count toward the width and are never split,
+// nor are UTF-8 characters (their continuation bytes don't count either).
+const WRAP_AWK = String.raw`
+  BEGIN { w = cols + 0; ind = "\033[2m\342\206\263\033[22m " }
+  {
+    if (!(cols + 0) && wf != "") { if ((getline l < wf) > 0 && l + 0 >= 20) w = l + 0; close(wf) }
+    if (w < 20) { print; fflush(); next }
+    s = $0; n = length(s); out = ""; col = 0; i = 1
+    while (i <= n) {
+      c = substr(s, i, 1)
+      if (c == "\033" && match(substr(s, i), /^\033\[[0-9;?]*[ -\/]*[@-~]/)) { out = out substr(s, i, RLENGTH); i += RLENGTH; continue }
+      if (c >= "\200" && c < "\300") { out = out c; i++; continue }
+      cw = (c == "\t") ? 8 - col % 8 : 1
+      if (col + cw > w - 1) { out = out "\n" ind; col = 2 }
+      out = out c; col += cw; i++
+    }
+    print out; fflush()
+  }`;
+
 // Run as `sh -c <script> sh <heartbeat file> <container name>`.
 // CORRAL_STALE and CORRAL_TICK exist for the tests.
 const PRELUDE = `hb=$1; name=$2
@@ -60,6 +84,18 @@ alive() { m=$(mtime "$hb") && [ $(( $(date +%s) - m )) -lt "$stale" ]; }
 trap : INT
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = true ]; }
 dim() { printf '\\033[2m%s\\033[0m\\n' "$1"; }
+# Wraps its input at the terminal's width (WRAP_AWK). The width goes to a file
+# beside the heartbeat, now and then every second while it runs; COLUMNS, when
+# set, fixes it instead.
+wrap() {
+  wf="\${hb%.alive}.cols"
+  cols_now() { s=$({ stty size </dev/tty; } 2>/dev/null) && printf '%s\\n' "\${s#* }" > "$wf"; }
+  cols_now
+  ( while sleep 1; do cols_now; done ) &
+  wp=$!
+  LC_ALL=C awk -v cols="\${COLUMNS:-0}" -v wf="$wf" '${WRAP_AWK}'
+  kill "$wp" 2>/dev/null
+}
 `;
 
 // awk: mask(s) hides secret-looking values on a line, as maskSecrets does:
@@ -91,7 +127,7 @@ const BODY = {
   logs: `since=
 while :; do
   if docker inspect "$name" >/dev/null 2>&1; then
-    docker logs -f --tail 300 \${since:+--since "$since"} "$name"
+    docker logs -f --tail 300 \${since:+--since "$since"} "$name" 2>&1 | wrap
     since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   fi
   # Following ended: stopped, gone, ctrl-c, or docker couldn't read the logs.
@@ -111,7 +147,7 @@ dim "— lines with error, fail, fatal, panic, exception, traceback, critical or
 since=
 while :; do
   if docker inspect "$name" >/dev/null 2>&1; then
-    docker logs -f --tail 2000 \${since:+--since "$since"} "$name" 2>&1 | awk "$pick"
+    docker logs -f --tail 2000 \${since:+--since "$since"} "$name" 2>&1 | awk "$pick" | wrap
     since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   fi
   running || dim "— container stopped, waiting for it to start —"

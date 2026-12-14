@@ -480,3 +480,25 @@ test("an unknown tab in the file shows Logs", async () => {
 test("the tab file lives beside the heartbeat", () => {
   assert.equal(tabFile("x"), `/app/cache/container-corral/${hashName("x")}.tab`);
 });
+
+test("logs wrap long lines at the terminal's width, continuations indented behind ↳", async () => {
+  const s = setup("running");
+  writeFileSync(s.hb, "");
+  const lines = join(s.dir, "lines");
+  const long = "127.0.0.1 - - [14/Dec/2026:20:16:21 +0000] \"GET / HTTP/2.0\" 200 17275 \"-\" \"curl/8.23.0\" \"-\"";
+  writeFileSync(lines, `${long}\n\x1b[32mgreen é ${"x".repeat(50)}\x1b[0m\nshort\n`);
+  const touch = fresh(s.hb);
+  const run = start("logs", s, "shop-api-1", { COLUMNS: "40", FAKE_LOG_LINES: lines, FAKE_LOGS_FAIL: "1" });
+  await sleep(600);
+  clearInterval(touch);
+  stop(run);
+  const visible = (l) => l.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+  const out = run.out.split("\n").map(visible);
+  assert.ok(out.every((l) => [...l].length <= 39), "nothing reaches the last column");
+  assert.doesNotMatch(run.out, /dev\/tty/, "no complaint without a terminal");
+  const first = out.findIndex((l) => l.startsWith("127.0.0.1"));
+  assert.match(out[first + 1], /^↳ /, "the continuation is indented");
+  assert.equal(out.slice(first, first + 3).map((l, i) => (i ? l.slice(2) : l)).join(""), long, "nothing lost");
+  assert.ok(out.some((l) => l === "short"), "a short line stays as it is");
+  assert.match(run.out, /\x1b\[32mgreen é x+\n\x1b\[2m↳/, "colour codes and é intact");
+});
