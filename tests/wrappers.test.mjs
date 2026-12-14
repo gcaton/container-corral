@@ -20,7 +20,15 @@ case "$1" in
     [ "$st" = missing ] && { echo "No such object" >&2; exit 1; }
     if [ "$2" = -f ]; then [ "$st" = running ] && echo true || echo false; else echo '[{}]'; fi ;;
   logs) echo "LOGS $*"; [ "$st" = running ] && [ -z "$FAKE_LOGS_FAIL" ] && sleep 30 ;;
-  top) echo "PID CMD" ;;
+  top)
+    if [ "$3" = -eo ]; then
+      [ -n "$FAKE_TOP_PLAIN" ] && { echo "unsupported option" >&2; exit 1; }
+      printf '%-20s%-20s%-20s%-20s%-20s%s\n' PID USER %CPU RSS ELAPSED COMMAND \
+        2271428 root 3.8 1240 01:02:03 'sh -c i=0; while :; do i=$((i+1)); echo "a very long command line that goes on and on"; done' \
+        2271350 www-data 0.9 204800 2-03:04:05 '/sbin/docker-init -- sh'
+    else
+      echo "PID CMD"
+    fi ;;
 esac
 `;
 
@@ -100,7 +108,7 @@ test("a fresh heartbeat keeps a wrapper alive", async () => {
   const ended = await within(run.exited, 4000);
   stop(run);
   assert.ok(ended, "didn't end after the heartbeat stopped");
-  assert.match(run.out, /PID CMD/);
+  assert.match(run.out, /PID/);
 });
 
 test("logs prints past output, then waits while the container is stopped", async () => {
@@ -181,4 +189,45 @@ test("ctrl-c stops what a tab runs, not the tab: logs follows again", async () =
   stop(run);
   assert.equal(ended, false, "ctrl-c ended the wrapper");
   assert.ok(run.out.split("\n").filter((l) => l.startsWith("LOGS")).length >= 2, "follows again");
+});
+
+test("processes: compact columns, memory in MB, commands cut to the width", async () => {
+  const s = setup("running");
+  writeFileSync(s.hb, "");
+  const touch = fresh(s.hb);
+  const run = start("top", s, "shop-api-1", { COLUMNS: "60" });
+  await sleep(600);
+  clearInterval(touch);
+  stop(run);
+  const lines = run.out.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "\n").split("\n").filter((l) => l.trim());
+  const header = lines.find((l) => /PID/.test(l));
+  assert.match(header, /^\s*PID\s+USER\s+CPU%\s+MEM\s+TIME\s+COMMAND/);
+  const row = lines.find((l) => l.includes("2271428"));
+  assert.match(row, /2271428\s+root\s+3\.8\s+1\.2M\s+01:02:03\s+sh -c i=0/);
+  assert.ok(lines.every((l) => l.length <= 60), "nothing wider than the terminal");
+  assert.match(lines.find((l) => l.includes("2271350")), /200M\s+2-03:04:05/);
+  assert.match(run.out, /2 processes/);
+});
+
+test("processes: falls back to plain docker top when ps options aren't supported", async () => {
+  const s = setup("running");
+  writeFileSync(s.hb, "");
+  const touch = fresh(s.hb);
+  const run = start("top", s, "shop-api-1", { COLUMNS: "60", FAKE_TOP_PLAIN: "1" });
+  await sleep(600);
+  clearInterval(touch);
+  stop(run);
+  assert.match(run.out, /PID CMD/);
+});
+
+test("processes redraws in place instead of clearing the screen", async () => {
+  const s = setup("running");
+  writeFileSync(s.hb, "");
+  const touch = fresh(s.hb);
+  const run = start("top", s, "shop-api-1", { COLUMNS: "60", CORRAL_TOP_S: "0.2" });
+  await sleep(700);
+  clearInterval(touch);
+  stop(run);
+  assert.doesNotMatch(run.out, /\x1b\[2J|\x1b\[3J|\x1bc/, "no full clear");
+  assert.ok(run.out.split("\x1b[H").length >= 3, "moves home each redraw");
 });

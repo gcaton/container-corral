@@ -76,7 +76,37 @@ done
   read _
 done
 `,
-  top: `while :; do clear; docker top "$name" 2>&1; sleep 2; done
+  // docker top runs ps on the host for the container's processes: ask ps for
+  // the useful columns, sorted by CPU, and print them compactly, each line cut
+  // to the terminal's width. Redraws in place (home, clear each line's end,
+  // then below) so nothing flickers. Plain docker top where ps can't do that.
+  top: `printf '\\033[?25l'
+while :; do
+  cols=\${COLUMNS:-$(tput cols 2>/dev/null || echo 100)}
+  if out=$(docker top "$name" -eo pid,user,%cpu,rss,etime,args --sort=-%cpu 2>/dev/null); then
+    printf '\\033[H'
+    printf '%s\\n' "$out" | awk -v w="$cols" -v now="$(date +%T)" '
+      function line(s) { printf "%s\\033[K\\n", substr(s, 1, w) }
+      NR == 1 { next }
+      {
+        pid = $1; user = $2; cpu = $3; rss = $4; t = $5
+        cmd = $0; for (i = 1; i <= 5; i++) sub(/^[ \\t]*[^ \\t]+/, "", cmd); sub(/^[ \\t]+/, "", cmd)
+        m = rss / 1024; mem = (m >= 10 ? sprintf("%dM", m + 0.5) : sprintf("%.1fM", m))
+        rows[++n] = sprintf("%7s %-8s %5s %6s %11s %s", pid, substr(user, 1, 8), cpu, mem, t, cmd)
+      }
+      END {
+        line(n " processes, busiest first. Updated " now)
+        line("")
+        line(sprintf("%7s %-8s %5s %6s %11s %s", "PID", "USER", "CPU%", "MEM", "TIME", "COMMAND"))
+        for (i = 1; i <= n; i++) line(rows[i])
+      }'
+  else
+    printf '\\033[H'
+    docker top "$name" 2>&1 | cut -c1-"$cols" | while IFS= read -r l; do printf '%s\\033[K\\n' "$l"; done
+  fi
+  printf '\\033[J'
+  sleep "\${CORRAL_TOP_S:-2}"
+done
 `,
   inspect: `while :; do
   docker inspect "$name" 2>&1 | \${PAGER:-less}

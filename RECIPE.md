@@ -34,7 +34,7 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
   - each tab is a terminal of its own, started the first time the tab is shown and kept while the window is open, so a shell session and the logs' scrollback survive switching back:
     - Logs: `docker logs -f --tail 300`. When the container stops, prints a dim "— container stopped, waiting for it to start —", waits for one with that name to run, then follows again from when it stopped, with nothing repeated.
     - Shell: bash if the image has it, else sh; when it exits (or the container isn't running) it waits for Enter to start another.
-    - Processes: `docker top`, every 2 s.
+    - Processes: `docker top <name> -eo pid,user,%cpu,rss,etime,args --sort=-%cpu` every 2 s, reprinted as compact columns (PID, USER, CPU%, MEM in MB, TIME, COMMAND) under "N processes, busiest first. Updated HH:MM:SS", each line cut to the terminal's width, redrawn in place (cursor home, clear to end of each line, then below; cursor hidden) rather than cleared, so it doesn't flicker. Plain `docker top` where the host's `ps` doesn't take those options.
     - Inspect: `docker inspect` in `$PAGER` (else `less`); quitting it offers to show it again.
   - none of the terminals ends by itself, so the window never closes on its own. ✕ ends them and closes the window. Closed any other way (a layout switch closes every window), they end themselves within about 20 s.
 - **Hovering a row** puts these buttons where the stats were:
