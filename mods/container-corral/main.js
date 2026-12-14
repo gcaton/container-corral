@@ -6,6 +6,7 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { exec, theme, run, notify, window, checking, readTextFile, nextCommand } from "herdr";
 import { STATE_COLOR, parsePorts, remoteHost, dotColor, loadJSON, errText, portUrl } from "./common.js";
+import { Dashboard, openDashboard as openDashboardWindow } from "./dashboard.js";
 
 const POLL_MS = 4000;
 const STATS_MS = 10000;
@@ -184,7 +185,13 @@ function composeKey(project, info) {
 
 
 export default class Containers extends View {
-  init(_props, cx) {
+  init(props, cx) {
+    // Given `dashboard`, this copy is a container's dashboard header.
+    if (props?.dashboard) {
+      this.dash = new Dashboard();
+      this.dash.init(props, cx);
+      return;
+    }
     this.containers = [];
     this.stats = {};
     this.context = null;
@@ -689,6 +696,10 @@ export default class Containers extends View {
     return { name: `logs: ${c.name}`, argv: ["docker", "logs", "-f", "--tail", "300", c.id] };
   }
 
+  openDashboard(c, cx) {
+    cx.spawn(async () => { await openDashboardWindow(c.name); });
+  }
+
   openLogs(c) {
     run("tab.new", this.logsTab(c));
   }
@@ -786,7 +797,8 @@ export default class Containers extends View {
       case "/": this.filter.focus(); break;
       case "down": case "j": this.moveSelection(1, cx); break;
       case "up": case "k": this.moveSelection(-1, cx); break;
-      case "enter": case "l": if (c) this.openLogs(c); break;
+      case "enter": if (c) this.openDashboard(c, cx); break;
+      case "l": if (c) this.openLogs(c); break;
       case "s": if (c?.state === "running") this.openShell(c); break;
       case "i": if (c) this.openInspect(c); break;
       case "y": if (c) this.copy(c, m.shift, cx); break;
@@ -833,7 +845,7 @@ export default class Containers extends View {
       .when(!running && !paused, (el) => el.child(this.button(t, rmKey, armed ? "rm?" : "rm",
         armed ? "Click again to remove" : "Remove this container",
         (cx) => { if (this.confirmed(rmKey, cx)) this.act(c, "rm", cx); }, armed ? t.blocked : null)))
-      .child(this.button(t, `logs-${c.id}`, "logs", "Follow logs in a new tab (enter)", () => this.openLogs(c)))
+      .child(this.button(t, `logs-${c.id}`, "logs", "Follow logs in a new tab (l)", () => this.openLogs(c)))
       .when(running, (el) => el.child(this.button(t, `sh-${c.id}`, "sh", "Open a shell in a new tab (s)", () => this.openShell(c))))
       .child(this.button(t, `inspect-${c.id}`, "i", "Inspect in a new tab (i)", () => this.openInspect(c)))
       .child(this.button(t, `copy-${c.id}`, copied ? "✓" : "⧉", "Copy name; shift-click copies the full ID (y)",
@@ -864,7 +876,7 @@ export default class Containers extends View {
       })
       .on_click((_e, cx) => {
         this.selected = c.id;
-        this.openLogs(c);
+        this.openDashboard(c, cx);
         cx.notify();
       })
       .child(h_flex().gap(8).items_center()
@@ -1004,7 +1016,12 @@ export default class Containers extends View {
         (cx) => { if (this.confirmed("prune", cx)) this.prune(cx); }, armed ? t.blocked : null));
   }
 
+  async close(cx) {
+    await this.dash?.close(cx);
+  }
+
   render(cx) {
+    if (this.dash) return this.dash.render(cx);
     this.renderedAt = Date.now();
     const t = theme();
     const running = this.containers.filter((c) => c.state === "running").length;

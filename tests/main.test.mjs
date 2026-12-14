@@ -241,7 +241,7 @@ test("prune asks first, then reports what it reclaimed", async () => {
 
 // ── keys and copy ────────────────────────────────────────────────────────────
 
-test("keys move the selection, open logs and copy", async () => {
+test("keys move the selection, open the dashboard or logs, and copy", async () => {
   const t = makeView({ focused: true });
   await load(t, [psLine({ id: "a", labels: COMPOSE("shop", "api") }), psLine({ id: "b", labels: COMPOSE("shop", "web") })]);
   t.key("j");
@@ -255,8 +255,12 @@ test("keys move the selection, open logs and copy", async () => {
   assert.equal(t.cx.clipboard, "a");
   t.key("y", { modifiers: { shift: true, control: false, alt: false, platform: false } });
   assert.equal(t.cx.clipboard, "a", "the full ID (here the same as the name)");
+  state.hc = (args) => (args[0] === "run" ? { code: 0, stdout: '{"address":"t30"}', stderr: "" } : { code: 0, stdout: '{"terminals":[]}', stderr: "" });
   t.key("enter");
-  assert.deepEqual(state.runs.at(-1).args.argv, ["docker", "logs", "-f", "--tail", "300", "a"]);
+  await t.settle();
+  assert.equal(state.overlays.at(-1).key, "corral:a", "enter opens the dashboard");
+  t.key("l");
+  assert.deepEqual(state.runs.at(-1).args.argv, ["docker", "logs", "-f", "--tail", "300", "a"], "l follows logs in a tab");
   t.key("/", { key_char: "/" });
   assert.ok(t.view.filter.focused);
 });
@@ -345,4 +349,24 @@ test("showing a hidden panel skips what happened meanwhile", () => {
   t.view.active(t.cx);
   assert.equal(t.view.diffNext, false);
   assert.ok(Date.now() / 1000 - t.view.eventsFloor < 1, "events read from now on");
+});
+
+test("clicking a container opens its dashboard, not a logs tab", async () => {
+  const t = makeView();
+  await load(t, [psLine({ id: "a1b2", name: "shop-api-1" })]);
+  state.hc = (args) => (args[0] === "run" ? { code: 0, stdout: '{"address":"t30"}', stderr: "" } : { code: 0, stdout: '{"terminals":[]}', stderr: "" });
+  t.render();
+  t.click("row-a1b2");
+  await t.settle();
+  assert.equal(state.overlays.at(-1).key, "corral:shop-api-1");
+  assert.ok(!state.runs.some((r) => r.name === "tab.new"));  state.els.get("row-a1b2").hover(true, t.cx);
+  assert.match(t.render().els.get("logs-a1b2").tip, /\(l\)$/, "the logs button names its key");
+});
+
+test("given dashboard props, the mod is a dashboard header and polls no containers", async () => {
+  const t = makeView({ props: { dashboard: "shop-api-1", tab: "logs" } });
+  const { texts, els } = t.render();
+  assert.ok(els.has("dash-tab-logs"));
+  assert.ok(texts.includes("shop-api-1"));
+  assert.ok(!state.execs.some((e) => e[1] === "ps"));
 });
