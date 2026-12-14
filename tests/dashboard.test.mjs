@@ -144,10 +144,17 @@ test("parses inspect: restarts, health, ports, compose labels", () => {
   ]);
 });
 
-test("sparklines scale CPU past 100 % and memory to the limit", () => {
-  assert.deepEqual(sparkBars([{ cpu: 50 }, { cpu: 200 }], "cpu", 100), [0.25, 1]);
-  assert.deepEqual(sparkBars([{ cpu: 50 }], "cpu", 100), [0.5]);
-  assert.deepEqual(sparkBars([{ mem: 256 }, { mem: 512 }], "mem", 1024), [0.25, 0.5]);
+test("sparklines scale to their own peak, above a floor", () => {
+  assert.deepEqual(sparkBars([{ cpu: 50 }, { cpu: 200 }], "cpu", 5), [0.25, 1], "past 100 % on several cores");
+  assert.deepEqual(sparkBars([{ cpu: 1 }, { cpu: 2 }], "cpu", 5), [0.2, 0.4], "near-idle stays low");
+  assert.deepEqual(sparkBars([{ mem: 256 }, { mem: 512 }], "mem", 0), [0.5, 1], "memory changes show, whatever the limit");
+  assert.deepEqual(sparkBars([{ mem: 0 }], "mem", 0), [0]);
+});
+
+test("the header draws CPU against a 5 % floor and memory against its peak", async () => {
+  const t = await makeDashboard({ dashboard: "shop-api-1", tab: "logs" });
+  const { CPU_FLOOR } = await loadModule("dashboard.js");
+  assert.equal(CPU_FLOOR, 5);
 });
 
 test("samples survive the header being rebuilt, and 60 are kept", async () => {

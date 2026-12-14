@@ -176,6 +176,9 @@ const STATS_MS = 2000;
 const BEAT_MS = 3000;
 const INSPECT_EVERY = 3; // polls between inspects: state changes show within 6 s
 const SAMPLES = 60;
+// Charts scale to their own peak so changes show; CPU never below this, so a
+// near-idle container doesn't look busy. Memory's limit is in the text.
+export const CPU_FLOOR = 5;
 
 const UNITS = { b: 1, kb: 1e3, mb: 1e6, gb: 1e9, tb: 1e12, kib: 2 ** 10, mib: 2 ** 20, gib: 2 ** 30, tib: 2 ** 40 };
 
@@ -221,8 +224,7 @@ export function parseInspect(j) {
   };
 }
 
-// Bar heights, 0..1, against `max` or the highest sample if that's higher
-// (CPU goes past 100 % with several cores).
+// Bar heights, 0..1, against the highest sample, or `max` if that's higher.
 export function sparkBars(samples, key, max) {
   const top = Math.max(max, ...samples.map((s) => s[key] ?? 0));
   return samples.map((s) => (top > 0 ? (s[key] ?? 0) / top : 0));
@@ -379,7 +381,6 @@ export class Dashboard extends View {
     const t = theme();
     const info = this.info;
     const s = this.latest;
-    const memMax = s?.limit || this.samples.at(-1)?.limit || 0;
     const running = info?.state === "running";
     const busy = this.busy;
     const label = info?.service ?? this.name;
@@ -404,8 +405,8 @@ export class Dashboard extends View {
       .child(actions);
 
     const charts = h_flex().gap(16)
-      .child(this.chart(t, "CPU", sparkBars(this.samples, "cpu", 100), s ? `${Math.round(s.cpu)} %` : "–", "working"))
-      .child(this.chart(t, "MEM", sparkBars(this.samples, "mem", memMax), s ? `${bytes(s.mem)} / ${bytes(s.limit)}` : "–", "done"));
+      .child(this.chart(t, "CPU", sparkBars(this.samples, "cpu", CPU_FLOOR), s ? `${Math.round(s.cpu)} %` : "–", "working"))
+      .child(this.chart(t, "MEM", sparkBars(this.samples, "mem", 0), s ? `${bytes(s.mem)} / ${bytes(s.limit)}` : "–", "done"));
 
     const facts = h_flex().gap(10).text_size(11).text_color(t.dim)
       .children((info?.ports ?? []).map((p) => {
