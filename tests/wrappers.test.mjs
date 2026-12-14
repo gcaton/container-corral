@@ -305,8 +305,11 @@ test("the inspect template works on a container without a healthcheck", async (t
     assert.match(out, /no healthcheck/);
     // and one whose check fails, so its log has entries
     execFileSync("docker", ["run", "-d", "--rm", "--name", sick, "--health-cmd", "echo nope; exit 1", "--health-interval", "1s", "alpine", "sleep", "60"], { stdio: "ignore" });
-    await sleep(2500);
-    const out2 = execFileSync("docker", ["inspect", "--format", tpl, sick], { encoding: "utf8" });
+    let out2 = "";
+    for (let i = 0; i < 30 && !out2.includes("@check 1"); i++) { // a slow CI runner may take a while
+      await sleep(500);
+      out2 = execFileSync("docker", ["inspect", "--format", tpl, sick], { encoding: "utf8" });
+    }
     assert.match(out2, /@check 1 "nope\\n"/);
   } finally {
     execFileSync("docker", ["rm", "-f", name, sick], { stdio: "ignore" });
