@@ -42,7 +42,11 @@ const PRELUDE = `hb=$1; name=$2
 stale=\${CORRAL_STALE:-20}; tick=\${CORRAL_TICK:-3}
 mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }
 alive() { m=$(mtime "$hb") && [ $(( $(date +%s) - m )) -lt "$stale" ]; }
-( while sleep "$tick"; do alive || kill -TERM 0; done ) &
+# Stale twice in a row, not once: after a laptop sleep the file is old until
+# the header's next beat, which comes within a tick.
+( while sleep "$tick"; do alive || { sleep "$tick"; alive; } || kill -TERM 0; done ) &
+# Ctrl-C stops what the tab runs (it gets the default), not the tab itself.
+trap : INT
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = true ]; }
 dim() { printf '\\033[2m%s\\033[0m\\n' "$1"; }
 `;
@@ -56,7 +60,9 @@ while :; do
     docker logs -f --tail 300 \${since:+--since "$since"} "$name"
     since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   fi
-  dim "— container stopped, waiting for it to start —"
+  # Following ended: stopped, gone, ctrl-c, or docker couldn't read the logs.
+  running || dim "— container stopped, waiting for it to start —"
+  sleep "$tick"
   until running; do sleep "$tick"; done
 done
 `,
@@ -97,8 +103,18 @@ async function liveTerminals() {
 
 // The address of the terminal showing this container's tab, started if it
 // isn't running yet; null (after telling the user) when it can't start.
-export async function ensureTerminal(name, tab) {
+// Opens already under way are shared (a double-click, a tab clicked twice):
+// hc refuses a second terminal with the same name.
+const starting = new Map();
+export function ensureTerminal(name, tab) {
   const want = termName(name, tab);
+  if (!starting.has(want)) {
+    starting.set(want, startTerminal(name, tab, want).finally(() => starting.delete(want)));
+  }
+  return starting.get(want);
+}
+
+async function startTerminal(name, tab, want) {
   const found = (await liveTerminals()).find((t) => t.name === want);
   if (found) return found.address;
   let r = null;
@@ -107,6 +123,9 @@ export async function ensureTerminal(name, tab) {
     r = await hc(["run", "--bg", "--json", "--no-parent", "--rm", "--name", want, "--",
       "sh", "-c", wrapperScript(tab), "sh", heartbeatPath(name), name]);
     if (r.code === 0) return JSON.parse(r.stdout).address;
+    // Another copy of the mod may have started it meanwhile.
+    const raced = (await liveTerminals()).find((t) => t.name === want);
+    if (raced) return raced.address;
   } catch (e) {
     err = e;
   }
@@ -181,6 +200,9 @@ const SAMPLES = 60;
 // copies of the mod, and rebuilds the header (new props, so a localStorage of
 // its own) on every tab switch. Gone when Herdr restarts, which is fine.
 const HISTORY = new Map();
+// What each container's header last showed, so a header rebuilt by a tab
+// switch draws the same thing in its first frame instead of filling in.
+const LAST = new Map();
 // Charts scale to their own peak so changes show; CPU never below this, so a
 // near-idle container doesn't look busy. Memory's limit is in the text.
 export const CPU_FLOOR = 5;
@@ -292,6 +314,7 @@ export class Dashboard extends View {
     this.polls = 0;
     this.build = null; // true: rebuild; false: pull & recreate; null: neither
     this.buildChecked = null; // the compose files it was worked out for
+    Object.assign(this, LAST.get(this.name));
     if (checking()) return;
     cx.timer.every(STATS_MS, (cx) => this.poll(cx));
     cx.timer.every(BEAT_MS, () => { beat(this.name, { create: false }); });
@@ -305,8 +328,14 @@ export class Dashboard extends View {
       } catch {
         this.host = null;
       }
+      this.remember();
       cx.notify();
     });
+  }
+
+  remember() {
+    const { info, latest, missing, host, build, buildChecked } = this;
+    LAST.set(this.name, { info, latest, missing, host, build, buildChecked });
   }
 
   poll(cx) {
@@ -321,6 +350,7 @@ export class Dashboard extends View {
           this.latest = s;
           this.samples = [...this.samples, { t: Date.now(), cpu: s.cpu, mem: s.mem, limit: s.limit }].slice(-SAMPLES);
           HISTORY.set(this.name, this.samples);
+          this.remember();
           ok = true;
         }
       } catch {
@@ -341,6 +371,7 @@ export class Dashboard extends View {
         this.info = null;
       }
       this.missing = !this.info;
+      this.remember();
       cx.notify();
       this.checkRebuild(cx);
     });
@@ -353,10 +384,11 @@ export class Dashboard extends View {
     const key = c && info.service ? `${info.project}\n${c.files.join(",")}` : null;
     if (key === this.buildChecked) return;
     this.buildChecked = key;
-    if (!key) { this.build = null; return; }
+    if (!key) { this.build = null; this.remember(); return; }
     cx.spawn(async (cx) => {
       const builds = (await filesHere(c.files)) ? await composeBuilds(info.project, c) : null;
       this.build = builds ? builds.has(info.service) : null;
+      this.remember();
       cx.notify();
     });
   }

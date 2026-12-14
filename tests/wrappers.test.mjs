@@ -19,7 +19,7 @@ case "$1" in
   inspect)
     [ "$st" = missing ] && { echo "No such object" >&2; exit 1; }
     if [ "$2" = -f ]; then [ "$st" = running ] && echo true || echo false; else echo '[{}]'; fi ;;
-  logs) echo "LOGS $*"; [ "$st" = running ] && sleep 30 ;;
+  logs) echo "LOGS $*"; [ "$st" = running ] && [ -z "$FAKE_LOGS_FAIL" ] && sleep 30 ;;
   top) echo "PID CMD" ;;
 esac
 `;
@@ -37,9 +37,9 @@ function setup(state = "running") {
 }
 
 // Runs a tab's script; resolves the child, its collected output and an exit promise.
-function start(tab, s, name = "shop-api-1") {
+function start(tab, s, name = "shop-api-1", env = {}) {
   const child = spawn("sh", ["-c", wrapperScript(tab), "sh", s.hb, name], {
-    env: { ...process.env, PATH: `${s.bin}:${process.env.PATH}`, FAKE_STATE: s.stateFile, CORRAL_STALE: "2", CORRAL_TICK: "0.2", PAGER: "cat" },
+    env: { ...process.env, PATH: `${s.bin}:${process.env.PATH}`, FAKE_STATE: s.stateFile, CORRAL_STALE: "2", CORRAL_TICK: "0.2", PAGER: "cat", ...env },
     detached: true, // its own process group, like a terminal's
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -138,4 +138,47 @@ test("every tab has a script that starts with the heartbeat watch", () => {
   for (const tab of ["logs", "shell", "top", "inspect"]) {
     assert.match(wrapperScript(tab), /kill -TERM 0/, tab);
   }
+});
+
+const fresh = (hb) => setInterval(() => { const now = Date.now() / 1000; utimesSync(hb, now, now); }, 100);
+
+test("logs doesn't spin when docker logs fails on a running container", async () => {
+  const s = setup("running");
+  writeFileSync(s.hb, "");
+  const touch = fresh(s.hb);
+  const run = start("logs", s, "shop-api-1", { FAKE_LOGS_FAIL: "1" });
+  await sleep(1000);
+  clearInterval(touch);
+  stop(run);
+  const calls = run.out.split("\n").filter((l) => l.startsWith("LOGS")).length;
+  assert.ok(calls <= 7, `${calls} docker logs calls in 1 s`);
+  assert.doesNotMatch(run.out, /container stopped/, "it isn't stopped");
+});
+
+test("a heartbeat stale for one check (say, after a laptop sleep) gets a second chance", async () => {
+  const s = setup();
+  writeFileSync(s.hb, "");
+  const old = Date.now() / 1000 - 60;
+  utimesSync(s.hb, old, old);
+  const run = start("top", s, "shop-api-1", { CORRAL_TICK: "0.5" });
+  await sleep(700); // after the first (stale) check, before the second
+  const touch = fresh(s.hb);
+  const ended = await within(run.exited, 1000);
+  clearInterval(touch);
+  stop(run);
+  assert.equal(ended, false, "ended on a single stale reading");
+});
+
+test("ctrl-c stops what a tab runs, not the tab: logs follows again", async () => {
+  const s = setup("running");
+  writeFileSync(s.hb, "");
+  const touch = fresh(s.hb);
+  const run = start("logs", s);
+  await sleep(500);
+  process.kill(-run.child.pid, "SIGINT"); // a terminal sends it to the whole foreground group
+  const ended = await within(run.exited, 1200);
+  clearInterval(touch);
+  stop(run);
+  assert.equal(ended, false, "ctrl-c ended the wrapper");
+  assert.ok(run.out.split("\n").filter((l) => l.startsWith("LOGS")).length >= 2, "follows again");
 });

@@ -346,3 +346,35 @@ test("the dashboard has no rebuild for a container compose didn't make", async (
   await t.settle();
   assert.ok(!t.render().els.has("dash-rebuild"));
 });
+
+test("two opens at once (a double-click) start one terminal and report nothing", async () => {
+  reset();
+  const started = new Set();
+  state.hc = (args) => {
+    if (args[0] === "ls") return { code: 0, stdout: JSON.stringify({ terminals: [...started].map((name) => ({ name, address: "t30", state: "live" })) }), stderr: "" };
+    if (args[0] === "run") {
+      const name = args[args.indexOf("--name") + 1];
+      if (started.has(name)) return { code: 1, stdout: "", stderr: `name ${name} is in use` };
+      started.add(name);
+      return { code: 0, stdout: '{"address":"t30"}', stderr: "" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  await Promise.all([openDashboard("dbl-api-1"), openDashboard("dbl-api-1")]);
+  assert.equal(state.hcs.filter((a) => a[0] === "run").length, 1);
+  assert.deepEqual(state.notes, []);
+  assert.ok(state.overlays.every((o) => o.layout.children[1].content.terminal === "t30"));
+});
+
+test("a rebuilt header draws the same facts at once, before docker answers", async () => {
+  const a = await makeDashboard({ dashboard: "same-api-1", tab: "logs" });
+  fakeDocker({ info: inspectJson({ restarts: 2, labels: { "com.docker.compose.service": "api" } }) });
+  a.view.refreshInspect(a.cx);
+  a.view.poll(a.cx);
+  await a.settle();
+  const before = a.render().texts.join("\n");
+  state.exec = () => new Promise(() => {}); // docker hasn't answered yet
+  const b = await makeDashboard({ dashboard: "same-api-1", tab: "shell" }, { keep: true });
+  const after = b.render().texts.join("\n");
+  assert.equal(after, before);
+});
