@@ -87,7 +87,7 @@ test("closing removes the heartbeat, kills only this container's terminals, clos
 
 // ---- The header ----
 
-const { parseStats, parseSize, parseInspect, sparkBars, chartTop, problemLine } = await loadModule("dashboard.js");
+const { parseStats, parseSize, parseInspect, sparkBars, chartTop, problemLine, ioRates, netSeries } = await loadModule("dashboard.js");
 import { makeDashboard } from "./helpers.mjs";
 
 function inspectJson({ status = "running", health = null, restarts = 0, startedAt = new Date(Date.now() - 3 * 3600e3).toISOString(), finishedAt = "2026-12-14T01:00:00Z", exitCode = 0, oom = false, error = "", checks = [], streak = 0, ports = {}, labels = {} } = {}) {
@@ -505,4 +505,38 @@ test("the header shows why the container stopped", async () => {
   const r = t.render();
   assert.ok(r.texts.some((x) => /^Exited 137: out of memory/.test(x)));
   assert.match(r.els.get("dash-problem").tip, /out of memory/);
+});
+
+test("stats give I/O byte counts", () => {
+  const s = parseStats(STATS());
+  assert.deepEqual([s.rx, s.tx, s.rd, s.wr], [1.2e6, 80e3, 0, 4.1e6]);
+});
+
+// docker rounds these to ~3 figures, so rates come from a 20 s window.
+const io = (t, rx, tx = 0, rd = 0, wr = 0) => ({ t: t * 1000, cpu: 0, mem: 0, rx, tx, rd, wr });
+
+test("rates come from the last 20 s of samples, not the last two", () => {
+  const samples = [io(0, 0), io(30, 1e6), io(40, 1.2e6, 1000, 0, 5000), io(50, 1.2e6, 1000, 0, 5000), io(60, 1.4e6, 3000, 0, 15000)];
+  assert.deepEqual(ioRates(samples), { rx: 1e4, tx: 100, rd: 0, wr: 500 }, "from t=40 to t=60");
+  assert.equal(ioRates([io(0, 5)]), null, "one sample: no rate yet");
+  assert.equal(ioRates([io(0, 5e6), io(10, 100)]).rx, null, "a restart resets the counters");
+});
+
+test("the network chart's bars are those windowed rates", () => {
+  const series = netSeries([io(0, 0), io(10, 1e5), io(20, 2e5, 1e5)]);
+  assert.deepEqual(series, [{ net: 0 }, { net: 1e4 }, { net: 1.5e4 }]);
+});
+
+test("the header shows rates and a network chart", async () => {
+  const t = await makeDashboard({ dashboard: "rate-api-1", tab: "logs" });
+  fakeDocker();
+  t.view.refreshInspect(t.cx);
+  await t.settle();
+  t.view.samples = [io(0, 0), io(20, 2e5, 4000, 0, 2e4)];
+  t.view.latest = parseStats(STATS());
+  const all = t.render().texts.join("\n");
+  assert.match(all, /NET/);
+  assert.match(all, /↓ 10 kB\/s ↑ 200 B\/s/);
+  assert.match(all, /disk r 0 B\/s w 1.0 kB\/s/);
+  assert.doesNotMatch(all, /net 1.2MB/, "totals are gone");
 });

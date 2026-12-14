@@ -339,6 +339,7 @@ const LAST = new Map();
 // Charts scale to their own peak so changes show; CPU never below this, so a
 // near-idle container doesn't look busy. Memory's limit is in the text.
 export const CPU_FLOOR = 5;
+const NET_FLOOR = 1000; // bytes/s: a quiet container's chart stays low
 
 const UNITS = { b: 1, kb: 1e3, mb: 1e6, gb: 1e9, tb: 1e12, kib: 2 ** 10, mib: 2 ** 20, gib: 2 ** 30, tib: 2 ** 40 };
 
@@ -353,7 +354,41 @@ export function parseSize(text) {
 export function parseStats(line) {
   const j = JSON.parse(line);
   const [mem, limit] = (j.MemUsage ?? "").split("/").map(parseSize);
-  return { cpu: parseFloat(j.CPUPerc) || 0, mem: mem ?? 0, limit: limit ?? 0, net: j.NetIO ?? "", block: j.BlockIO ?? "", pids: j.PIDs ?? "" };
+  const [rx, tx] = (j.NetIO ?? "").split("/").map(parseSize);
+  const [rd, wr] = (j.BlockIO ?? "").split("/").map(parseSize);
+  return {
+    cpu: parseFloat(j.CPUPerc) || 0, mem: mem ?? 0, limit: limit ?? 0,
+    net: j.NetIO ?? "", block: j.BlockIO ?? "", pids: j.PIDs ?? "",
+    rx: rx ?? 0, tx: tx ?? 0, rd: rd ?? 0, wr: wr ?? 0,
+  };
+}
+
+// docker rounds I/O totals to about 3 figures ("10.7MB"), so a rate between
+// two polls 2 s apart is mostly 0 with spikes: rates span this window.
+const RATE_MS = 20000;
+const IO_KEYS = ["rx", "tx", "rd", "wr"];
+
+// Bytes per second over the last RATE_MS of samples: { rx, tx, rd, wr }, each
+// null when its counter went down (the container restarted); null with fewer
+// than two samples.
+export function ioRates(samples) {
+  const io = samples.filter((x) => x.rx !== undefined);
+  const last = io.at(-1);
+  const first = io.find((x) => x !== last && x.t >= last.t - RATE_MS);
+  if (!last || !first) return null;
+  const dt = (last.t - first.t) / 1000;
+  return Object.fromEntries(IO_KEYS.map((k) => {
+    const d = last[k] - first[k];
+    return [k, d < 0 || !(dt > 0) ? null : d / dt];
+  }));
+}
+
+// The network chart's samples: { net } bytes/s in plus out, windowed as above.
+export function netSeries(samples) {
+  return samples.map((_x, i) => {
+    const r = ioRates(samples.slice(0, i + 1));
+    return { net: r ? (r.rx ?? 0) + (r.tx ?? 0) : 0 };
+  });
 }
 
 // One element of `docker inspect` output.
@@ -546,7 +581,7 @@ export class Dashboard extends View {
         if (line) {
           const s = parseStats(line);
           this.latest = s;
-          this.samples = [...this.samples, { t: Date.now(), cpu: s.cpu, mem: s.mem, limit: s.limit }].slice(-SAMPLES);
+          this.samples = [...this.samples, { t: Date.now(), cpu: s.cpu, mem: s.mem, limit: s.limit, rx: s.rx, tx: s.tx, rd: s.rd, wr: s.wr }].slice(-SAMPLES);
           HISTORY.set(this.name, this.samples);
           this.remember();
           ok = true;
@@ -687,11 +722,16 @@ export class Dashboard extends View {
         .child(this.missing ? "not found, waiting" : info ? statusText(info) : "…"))
       .child(actions);
 
+    const rates = ioRates(this.samples);
+    const rate = (n) => (n == null ? "–" : `${bytes(n)}/s`);
+    const net = netSeries(this.samples);
     const charts = h_flex().gap(16)
       .child(this.chart(t, "CPU", sparkBars(this.samples, "cpu", CPU_FLOOR), s ? `${Math.round(s.cpu)} %` : "–", "working",
         this.samples.length ? `chart to ${Math.round(chartTop(this.samples, "cpu", CPU_FLOOR))} %` : null))
       .child(this.chart(t, "MEM", sparkBars(this.samples, "mem", 0), s ? `${bytes(s.mem)} / ${bytes(s.limit)}` : "–", "done",
-        this.samples.length ? `chart to ${bytes(chartTop(this.samples, "mem", 0))}` : null));
+        this.samples.length ? `chart to ${bytes(chartTop(this.samples, "mem", 0))}` : null))
+      .child(this.chart(t, "NET", sparkBars(net, "net", NET_FLOOR), rates ? `↓ ${rate(rates.rx)} ↑ ${rate(rates.tx)}` : "–", "idle",
+        rates ? `chart to ${bytes(chartTop(net, "net", NET_FLOOR))}/s` : null));
 
     const problem = problemLine(info);
     const facts = h_flex().gap(10).text_size(11).text_color(t.dim)
@@ -707,8 +747,8 @@ export class Dashboard extends View {
       }))
       .when(Boolean(info), (el) => el.child(div().flex_none().child(`restarts ${info.restarts}`)))
       .when(Boolean(s), (el) => el
-        .child(div().flex_none().child(`net ${s.net}`))
-        .child(div().flex_none().child(`block ${s.block}`))
+        .child(div().id("dash-disk").flex_none().tooltip(`Since it started: net ${s.net}, disk ${s.block}`)
+          .child(`disk r ${rate(rates?.rd)} w ${rate(rates?.wr)}`))
         .child(div().flex_none().child(`pids ${s.pids}`)));
 
     const tabs = h_flex().gap(2)
