@@ -434,3 +434,33 @@ test("no rebuild without the compose files here, or for a standalone container",
     assert.ok(!t.render().els.has(`rebuild-${id}`), id);
   }
 });
+
+test("a service behind a compose profile still gets rebuild, not pull & recreate", async () => {
+  const t = makeView();
+  hereFiles();
+  const ps = psLine({ id: "k", name: "shop-worker-1", labels: COMPOSE("shop", "worker") });
+  state.exec = (cmd, args) => {
+    if (args[0] === "ps") return { code: 0, stdout: ps, stderr: "" };
+    if (args[0] === "compose" && args.includes("config")) {
+      // Without --profile '*', compose leaves profile-only services out.
+      const services = args.includes("--profile") ? { worker: { build: { context: "." } } } : {};
+      return { code: 0, stdout: JSON.stringify({ services }), stderr: "" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  t.view.refresh(t.cx);
+  await t.settle();
+  await t.settle();
+  t.render();
+  state.els.get("row-k").hover(true, t.cx);
+  assert.match(t.render().els.get("rebuild-k").tip, /^Rebuild/);
+});
+
+test("no rebuild for a service compose config doesn't list", async () => {
+  const t = makeView();
+  hereFiles();
+  await loadCompose(t, [psLine({ id: "g", name: "shop-ghost-1", labels: COMPOSE("shop", "ghost") })]);
+  t.render();
+  state.els.get("row-g").hover(true, t.cx);
+  assert.ok(!t.render().els.has("rebuild-g"));
+});

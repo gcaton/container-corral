@@ -96,14 +96,15 @@ export async function filesHere(files) {
   return true;
 }
 
-// The services compose builds from a Dockerfile; null when compose can't say.
+// Each service compose knows → whether it's built from a Dockerfile (every
+// profile, so profile-only services are listed too); null when compose can't say.
 export async function composeBuilds(project, info) {
   try {
     const [cmd, ...args] = composeBase(project, info);
-    const r = await exec(cmd, [...args, "config", "--format", "json"], { timeout: 30000 });
+    const r = await exec(cmd, [...args, "--profile", "*", "config", "--format", "json"], { timeout: 30000 });
     if (r.code !== 0) return null;
     const services = JSON.parse(r.stdout).services ?? {};
-    return new Set(Object.keys(services).filter((s) => services[s]?.build));
+    return new Map(Object.entries(services).map(([name, s]) => [name, Boolean(s?.build)]));
   } catch {
     return null;
   }

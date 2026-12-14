@@ -382,12 +382,16 @@ export class Dashboard extends View {
     const info = this.info;
     const c = info?.compose;
     const key = c && info.service ? `${info.project}\n${c.files.join(",")}` : null;
-    if (key === this.buildChecked) return;
-    this.buildChecked = key;
-    if (!key) { this.build = null; this.remember(); return; }
+    // buildChecked is set (and remembered) only with the answer, so a header
+    // rebuilt by a tab switch meanwhile asks again rather than never.
+    if (key === this.buildChecked || key === this.buildPending) return;
+    if (!key) { this.build = null; this.buildChecked = null; this.remember(); return; }
+    this.buildPending = key;
     cx.spawn(async (cx) => {
       const builds = (await filesHere(c.files)) ? await composeBuilds(info.project, c) : null;
-      this.build = builds ? builds.has(info.service) : null;
+      this.build = builds?.get(info.service) ?? null;
+      this.buildChecked = key;
+      this.buildPending = null;
       this.remember();
       cx.notify();
     });

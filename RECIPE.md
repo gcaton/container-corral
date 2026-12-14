@@ -42,7 +42,7 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
   - paused: ▶ unpause
   - stopped: ▶ start, `rm`
   - always: ↻ restart, `logs` (a Herdr tab following them),
-  - compose containers whose files are on this machine: ⚒ rebuild (`compose up -d --build --force-recreate --no-deps <service>`), or ⤓ pull & recreate (`--pull always` instead of `--build`) when `compose config --format json` shows the service has no `build`. It runs in a tab like `up`, and its exit isn't reported. `i` (inspect in a pager tab), ⧉ (copy the name; shift-click copies the full ID; shows ✓ for 1.5 s)
+  - compose containers whose files are on this machine: ⚒ rebuild (`compose up -d --build --force-recreate --no-deps <service>`), or ⤓ pull & recreate (`--pull always` instead of `--build`) when `compose --profile '*' config --format json` shows the service has no `build` (a service it doesn't list gets neither). It runs in a tab like `up`, and its exit isn't reported. `i` (inspect in a pager tab), ⧉ (copy the name; shift-click copies the full ID; shows ✓ for 1.5 s)
   - running only: `sh` (a shell tab, bash if the image has it)
 
   While an action runs, a braille spinner replaces the dot and shows "verb…".
@@ -83,7 +83,7 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
   - `start|stop|restart|pause|unpause|rm <id>`
   - `compose -p <project> start|stop|restart|rm -f|logs`
   - `system prune -f`
-  - `compose … config --format json`, once per project whose files are here, to see which services build
+  - `compose … --profile '*' config --format json`, once per project whose files are here, to see which services build
   - for an open dashboard: `stats --no-stream --format '{{json .}}' <name>`, `inspect <name>`, `start|stop|restart <name>`
 - Tabs it opens with `run("tab.new", { name, argv | folder })`: logs, `exec -it … sh -c 'command -v bash && exec bash || exec sh'`, `inspect | $PAGER`, and compose `up -d`/`pull`/`down`. The compose commands pass `--project-directory`, every `-f` and `--env-file` taken from the containers' compose labels.
 - The dashboard window: `openOverlay({ kind: "window", key: "corral:<name>", width: 760, height: 520, layout: { type: "column", children: [ { type: "block", size: { px: 150 }, content: { mod: "container-corral", props: { dashboard: <name>, tab } } }, { type: "block", content: { terminal: <address> } } ] } })`. Switching tabs opens the same key again with the tab's terminal.

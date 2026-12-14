@@ -209,7 +209,7 @@ export default class Containers extends View {
     this.dfLoading = false;
     this.busyGlobal = {};
     this.composeLocal = {};
-    this.composeBuild = {}; // composeKey → Set of services built from a Dockerfile
+    this.composeBuild = {}; // composeKey → Map of service → built from a Dockerfile
     this.moreOpen = null;
     this.copied = null;
     this.selected = null;
@@ -655,7 +655,7 @@ export default class Containers extends View {
     if (!c.compose || !c.service || c.project === NO_PROJECT) return null;
     const key = composeKey(c.project, c.compose);
     const builds = this.composeLocal[key] ? this.composeBuild[key] : null;
-    return builds ? builds.has(c.service) : null;
+    return builds?.get(c.service) ?? null;
   }
 
   rebuild(c) {

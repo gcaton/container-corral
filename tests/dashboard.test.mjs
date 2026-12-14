@@ -378,3 +378,35 @@ test("a rebuilt header draws the same facts at once, before docker answers", asy
   const after = b.render().texts.join("\n");
   assert.equal(after, before);
 });
+
+test("switching tabs while rebuild support is being checked doesn't lose the button", async () => {
+  const labels = {
+    "com.docker.compose.project": "shop", "com.docker.compose.service": "api",
+    "com.docker.compose.project.working_dir": "/w/shop",
+    "com.docker.compose.project.config_files": "/w/shop/compose.yml",
+  };
+  const a = await makeDashboard({ dashboard: "slow-api-1", tab: "logs" });
+  state.files.add("/w/shop/compose.yml");
+  let configs = 0;
+  state.exec = (cmd, args) => {
+    if (args[0] === "inspect") return { code: 0, stdout: inspectJson({ labels }), stderr: "" };
+    if (args[0] === "stats") return { code: 0, stdout: STATS(), stderr: "" };
+    if (args.includes("config")) { configs++; return new Promise(() => {}); } // still running
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  a.view.refreshInspect(a.cx);
+  a.view.poll(a.cx);
+  await Promise.race([a.settle(), new Promise((r) => setTimeout(r, 50))]);
+  assert.equal(configs, 1);
+  // The tab switch rebuilds the header before compose config answered.
+  state.exec = (cmd, args) => {
+    if (args[0] === "inspect") return { code: 0, stdout: inspectJson({ labels }), stderr: "" };
+    if (args.includes("config")) return { code: 0, stdout: JSON.stringify({ services: { api: { build: {} } } }), stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const b = await makeDashboard({ dashboard: "slow-api-1", tab: "shell" }, { keep: true });
+  b.view.refreshInspect(b.cx);
+  await b.settle();
+  await b.settle();
+  assert.ok(b.render().els.has("dash-rebuild"));
+});
