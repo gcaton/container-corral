@@ -179,6 +179,12 @@ function shortSize(size) {
 }
 
 
+// Docker's RFC 3339 times carry nanoseconds; not every Date parser takes more
+// than milliseconds.
+function parseTime(text) {
+  return Date.parse(String(text ?? "").replace(/(\.\d{3})\d+/, "$1"));
+}
+
 function composeKey(project, info) {
   return `${project}\n${info.files.join(",")}`;
 }
@@ -219,6 +225,8 @@ export default class Containers extends View {
     // When render() last ran; 0 so a panel that starts hidden never polls.
     this.renderedAt = 0;
     this.hidden = false;
+    this.probed = false;
+    this.clockSkew = 0; // the daemon's clock minus ours, in seconds (see refreshContext)
     this.collapsed = loadJSON("containers.collapsed", {});
     this.busy = {};
     this.busyProject = {};
@@ -236,6 +244,7 @@ export default class Containers extends View {
     this.seenEvents = new Map();
     this.dies = {};
     this.muted = {};
+    this.loopAt = {}; // when the die that tripped a crash-loop alert happened
     this.unhealthy = {};
     this.confirm = null;
     this.hovered = null;
@@ -297,10 +306,15 @@ export default class Containers extends View {
       return false;
     }
     if (now - this.renderedAt >= HIDDEN_MS) {
-      this.hidden = true;
-      cx.notify(); // if the panel is shown again, this render notices
+      // A shown panel renders only when a poll ends, and a slow docker can
+      // take longer than HIDDEN_MS: ask for a render first, and call the
+      // panel hidden only if the next tick finds that none came.
+      if (this.probed) this.hidden = true;
+      this.probed = true;
+      cx.notify(); // if the panel is shown (again), this render notices
       return false;
     }
+    this.probed = false;
     if (this.hidden) {
       this.hidden = false;
       this.eventsFloor = now / 1000;
@@ -324,7 +338,8 @@ export default class Containers extends View {
         const r = await exec("docker", ["ps", "-a", "--no-trunc", "--format", "{{json .}}"], { timeout: 10000 });
         if (r.code === 0) {
           const next = parse(r.stdout);
-          if (this.diffNext && this.loaded && !this.error) this.diffExits(next, cx);
+          // this.containers is still the list from before a gap or an outage.
+          if (this.diffNext && this.loaded) this.diffExits(next, cx);
           this.diffNext = false;
           this.containers = next;
           this.error = null;
@@ -383,7 +398,12 @@ export default class Containers extends View {
   // The compose files are paths on the machine compose ran on. Offer up/pull/down
   // only when they're readable here (not, say, on a remote context's host).
   checkComposeFiles(cx) {
-    for (const [project, info] of this.composeProjects()) {
+    // Containers of one project can record different files (`-f a.yml` for
+    // one service, `-f a.yml -f b.yml` for another): check each set.
+    for (const c of this.containers) {
+      if (!c.compose || c.project === NO_PROJECT) continue;
+      const project = c.project;
+      const info = c.compose;
       const key = composeKey(project, info);
       if (key in this.composeLocal) continue;
       this.composeLocal[key] = false;
@@ -421,6 +441,18 @@ export default class Containers extends View {
       } catch {
         this.host = null;
       }
+      // docker events' --since/--until are read by the daemon's clock, which
+      // on a remote context may not be ours.
+      try {
+        const before = Date.now();
+        const r = await exec("docker", ["info", "--format", "{{.SystemTime}}"], { timeout: 10000 });
+        const daemon = r.code === 0 ? parseTime(r.stdout.trim()) : NaN;
+        const skew = (daemon - (before + Date.now()) / 2) / 1000;
+        // Under a second is the time the call took, not a different clock.
+        this.clockSkew = Number.isFinite(skew) && Math.abs(skew) >= 1 ? skew : 0;
+      } catch {
+        this.clockSkew = 0;
+      }
       cx.notify();
     });
   }
@@ -438,9 +470,10 @@ export default class Containers extends View {
     const since = Math.max(this.eventsUntil - EVENTS_OVERLAP_S, this.eventsFloor);
     if (until <= since) return;
     this.eventsLoading = true;
+    const skew = this.clockSkew;
     cx.spawn(async (cx) => {
       try {
-        const r = await exec("docker", ["events", "--since", since.toFixed(3), "--until", until.toFixed(3),
+        const r = await exec("docker", ["events", "--since", (since + skew).toFixed(3), "--until", (until + skew).toFixed(3),
           "--filter", "type=container", "--format", "{{json .}}"], { timeout: 10000 });
         if (r.code === 0) {
           this.eventsUntil = until;
@@ -462,6 +495,7 @@ export default class Containers extends View {
   }
 
   handleEvents(stdout, cx) {
+    const events = [];
     for (const line of stdout.split("\n")) {
       if (!line.trim()) continue;
       let ev;
@@ -475,7 +509,14 @@ export default class Containers extends View {
       const key = `${ev.timeNano}:${id}:${action}`;
       if (!id || this.seenEvents.has(key)) continue;
       this.seenEvents.set(key, Date.now());
-      const a = ev.Actor.Attributes ?? {};
+      // Event times are the daemon's: bring them to our clock.
+      const at = ev.timeNano ? ev.timeNano / 1e6 - this.clockSkew * 1000 : Date.now();
+      events.push({ id, action, at, a: ev.Actor.Attributes ?? {} });
+    }
+    // Docker sends a stop's `die` before its `stop`: note the stops first, so
+    // a requested exit never counts towards a crash loop.
+    for (const e of events) if (e.action === "stop") this.onStop(e.id, e.at);
+    for (const { id, action, at, a } of events) {
       const c = {
         id,
         name: a.name ?? id.slice(0, 12),
@@ -483,11 +524,12 @@ export default class Containers extends View {
         project: a["com.docker.compose.project"] ?? NO_PROJECT,
         service: a["com.docker.compose.service"],
       };
-      const at = ev.timeNano ? ev.timeNano / 1e6 : Date.now();
       if (action === "oom") this.oom[id] = true;
-      else if (action === "start") delete this.oom[id];
-      else if (action === "stop") this.onStop(id, at);
-      else if (action === "die") this.onDie({ ...c, code: a.exitCode ?? null, oom: Boolean(this.oom[id]) }, at, cx);
+      else if (action === "start") {
+        delete this.oom[id];
+        // A restart begins a new run: if it turns unhealthy, say so again.
+        delete this.unhealthy[id];
+      } else if (action === "die") this.onDie({ ...c, code: a.exitCode ?? null, oom: Boolean(this.oom[id]) }, at, cx);
       else if (action.startsWith("health_status")) this.onHealth(c, action.split(":").pop().trim());
     }
   }
@@ -508,6 +550,9 @@ export default class Containers extends View {
     this.stopped[id] = at;
     this.pendingExits = this.pendingExits.filter((p) => p.id !== id);
     if (this.dies[id]) this.dies[id] = this.dies[id].filter((t) => Math.abs(t - at) >= STOP_GRACE_MS);
+    // Its die came in an earlier window and was taken for a crash loop:
+    // the alert is out, but don't keep the container muted for it.
+    if (Math.abs((this.loopAt[id] ?? -Infinity) - at) < STOP_GRACE_MS) delete this.muted[id];
   }
 
   onDie(c, at, cx) {
@@ -523,6 +568,7 @@ export default class Containers extends View {
       this.pendingExits = this.pendingExits.filter((p) => p.id !== c.id);
       delete this.dies[c.id];
       this.muted[c.id] = now + LOOP_MUTE_MS;
+      this.loopAt[c.id] = at;
       notify({
         title: `${c.service ?? c.name} keeps crashing`,
         body: `Exited ${dies.length} times in ${span(at - dies[0])}${c.code ? `, last with ${describeCode(c.code, c.oom)}` : ""}. Muted for 15 minutes.`,

@@ -36,6 +36,7 @@ case "$1" in
       echo "PID CMD"
     fi ;;
   diff) [ "$st" = missing ] && { echo "Error: No such container: $2" >&2; exit 1; }; cat "$FAKE_DIFF" ;;
+  info) [ -n "$FAKE_NOW" ] && echo "$FAKE_NOW" ;;
   compose) echo "COMPOSE $*" >> "$FAKE_CALLS"; cat "$FAKE_COMPOSE" ;;
 esac
 `;
@@ -133,6 +134,19 @@ test("logs prints past output, then waits while the container is stopped", async
   clearInterval(touch);
   stop(run);
   assert.match(run.out, /LOGS logs -f --tail 300 --since \S+ shop-api-1/, "follows again from when it stopped");
+});
+
+test("logs follows again from the daemon's time, not this machine's", async () => {
+  const s = setup("stopped");
+  writeFileSync(s.hb, "");
+  const touch = fresh(s.hb);
+  const run = start("logs", s, "shop-api-1", { FAKE_NOW: "2031-02-03T04:05:06.123456789Z" });
+  await sleep(500);
+  writeFileSync(s.stateFile, "running");
+  await sleep(800);
+  clearInterval(touch);
+  stop(run);
+  assert.match(run.out, /LOGS logs -f --tail 300 --since 2031-02-03T04:05:06\.123456789Z shop-api-1/);
 });
 
 test("logs waits for a missing container and follows it when it appears", async () => {
@@ -275,7 +289,12 @@ test("inspect shows a readable summary: secrets masked, compose labels folded, p
   assert.match(out, /Username=app;Password=••••;Port=5432/, "secrets inside connection strings");
   assert.match(out, /postgres:\/\/app:••••@db:5432\/shop/, "passwords in URLs");
   assert.match(out, /User Id=sa;pwd=••••'/, "and in the command line");
+  assert.match(out, /run --requirepass •••• --auth-token •••• --db /, "and after a secret-named flag");
   assert.doesNotMatch(out, /hunter[3456]/);
+  assert.match(out, /^  TLS_PRIVATE_KEY=••••$/m, "a value with line breaks is masked whole");
+  assert.doesNotMatch(out, /MIIEvQ|DB_HOST|END PRIVATE KEY/);
+  assert.match(out, /^  MOTD=hello & welcome\n {6}second line password=••••$/m, "other values keep their lines");
+  assert.doesNotMatch(out, /hunter(9|1[012])|hunter 12/);
   assert.match(out, /^  unhealthy, failing streak 2$/m);
   assert.match(out, /^  last checks: 0 1 1$/m);
   assert.match(out, /^  last failure: curl: \(7\) Failed to connect to db port 5432: Password=••••$/m);
@@ -380,7 +399,7 @@ test("compose shows the service's config with secrets masked", async () => {
   const over = file(s, "proj/compose.override.yml", "services: {}\n");
   const labels = file(s, "labels", `shop|${join(s.dir, "proj")}|${yml},${over}||api\n`);
   const calls = file(s, "calls", "");
-  const config = file(s, "config", "services:\n  api:\n    environment:\n      DB_PASSWORD: hunter7\n      DATABASE_URL: postgres://app:hunter8@db/shop\n      LOG_LEVEL: info\n");
+  const config = file(s, "config", "services:\n  api:\n    command: redis-server --requirepass hunter9\n    environment:\n      DB_PASSWORD: hunter7\n      DATABASE_URL: postgres://app:hunter8@db/shop\n      TLS_PRIVATE_KEY: |-\n        -----BEGIN PRIVATE KEY-----\n        MIIEvQhunter10\n\n        -----END PRIVATE KEY-----\n      LOG_LEVEL: info\n    image: shop-api\n");
   const run = start("compose", s, "shop-api-1", { FAKE_LABELS: labels, FAKE_CALLS: calls, FAKE_COMPOSE: config });
   await sleep(500);
   clearInterval(touch);
@@ -390,7 +409,9 @@ test("compose shows the service's config with secrets masked", async () => {
   assert.match(out, /DB_PASSWORD: ••••/);
   assert.match(out, /postgres:\/\/app:••••@db/);
   assert.match(out, /LOG_LEVEL: info/);
-  assert.doesNotMatch(out, /hunter[78]/);
+  assert.match(out, /TLS_PRIVATE_KEY: ••••\n {6}LOG_LEVEL: info\n {4}image: shop-api/, "a block scalar is hidden with its key");
+  assert.match(out, /--requirepass ••••/);
+  assert.doesNotMatch(out, /hunter|MIIEvQ|PRIVATE KEY-/);
 });
 
 test("compose explains when the files aren't on this machine", async () => {

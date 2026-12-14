@@ -257,6 +257,36 @@ test("a stopped container offers start; a running one stop and restart", async (
   assert.ok(!els.has("dash-start"));
 });
 
+test("a paused container offers unpause, not a start that docker would refuse", async () => {
+  const t = await makeDashboard({ dashboard: "shop-api-1", tab: "logs" });
+  fakeDocker({ info: inspectJson({ status: "paused" }) });
+  t.view.refreshInspect(t.cx);
+  await t.settle();
+  const { els } = t.render();
+  assert.ok(els.has("dash-unpause"));
+  assert.ok(!els.has("dash-start"));
+  t.click("dash-unpause");
+  await t.settle();
+  assert.ok(state.execs.some((e) => e.join(" ") === "docker unpause shop-api-1"));
+});
+
+test("a restarting container offers stop, not start", async () => {
+  const t = await makeDashboard({ dashboard: "shop-api-1", tab: "logs" });
+  fakeDocker({ info: inspectJson({ status: "restarting" }) });
+  t.view.refreshInspect(t.cx);
+  await t.settle();
+  const { els } = t.render();
+  assert.ok(els.has("dash-stop"));
+  assert.ok(!els.has("dash-start") && !els.has("dash-unpause"));
+});
+
+test("maskSecrets hides the argument after a secret-named flag", async () => {
+  const { maskSecrets } = await loadModule("dashboard.js");
+  assert.equal(maskSecrets("redis-server --requirepass s3cret --port 6379"), "redis-server --requirepass •••• --port 6379");
+  assert.equal(maskSecrets("run --auth-token 'a b' -password \"c d\" x"), "run --auth-token •••• -password •••• x");
+  assert.equal(maskSecrets("--password=x --token-file /run/t my-token is --pass --verbose"), "--password=•••• --token-file /run/t my-token is --pass --verbose");
+});
+
 test("start runs docker start by name and inspects again", async () => {
   const t = await makeDashboard({ dashboard: "shop-api-1", tab: "logs" });
   fakeDocker({ info: inspectJson({ status: "exited" }) });

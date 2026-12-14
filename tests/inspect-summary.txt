@@ -3,7 +3,7 @@
   state      running (healthy), started 2026-12-14T09:49:00.212573332Z
   created    2026-12-14T09:49:00.042710431Z
   restarts   0 (policy: no)
-  command     run --db 'Server=db;User Id=sa;pwd=hunter5' sh -c i=0; while :; do i=$((i+1)); echo "$(date +%T) GET /orders/$i 200 $((RANDOM%90+5))ms"; [ $((i%7)) = 0 ] && echo "$(date +%T) WARN slow query on orders ($((RANDOM%900+300))ms)"; j=0; while [ $j -lt $((RANDOM%60000+20000)) ]; do j=$((j+1)); done; sleep 1; done
+  command     run --requirepass hunter11 --auth-token 'hunter 12' --db 'Server=db;User Id=sa;pwd=hunter5' sh -c i=0; while :; do i=$((i+1)); echo "$(date +%T) GET /orders/$i 200 $((RANDOM%90+5))ms"; [ $((i%7)) = 0 ] && echo "$(date +%T) WARN slow query on orders ($((RANDOM%900+300))ms)"; j=0; while [ $j -lt $((RANDOM%60000+20000)) ]; do j=$((j+1)); done; sleep 1; done
   workdir    /  user 
 
 PORTS
@@ -17,12 +17,14 @@ NETWORKS
   shop_default  172.19.0.2  aliases shop-api-1, api
 
 ENVIRONMENT
-  API_KEY=abc123
-  DB_PASSWORD=hunter2
-  LOG_LEVEL=info
-  ConnectionStrings__Db=Host=db;Username=app;Password=hunter3;Port=5432
-  DATABASE_URL=postgres://app:hunter4@db:5432/shop
-  PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  "API_KEY=abc123"
+  "DB_PASSWORD=hunter2"
+  "LOG_LEVEL=info"
+  "ConnectionStrings__Db=Host=db;Username=app;Password=hunter3;Port=5432"
+  "DATABASE_URL=postgres://app:hunter4@db:5432/shop"
+  "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  "TLS_PRIVATE_KEY=-----BEGIN PRIVATE KEY-----\nMIIEvQhunter9\n  DB_HOST=leak\n-----END PRIVATE KEY-----"
+  "MOTD=hello \u0026 welcome\nsecond line password=hunter10"
 
 LABELS
   com.docker.compose.config-hash=360b2c6a6125dbd4c4267567991be6b3902f700bc0ed3788ce0a48ab1455391b

@@ -95,6 +95,27 @@ test("requested stops are not reported, whichever event comes first", () => {
   assert.deepEqual(state.notes, []);
 });
 
+test("a stop after an earlier crash isn't a crash loop, though its die comes first", () => {
+  const t = makeView();
+  const at = Date.now();
+  t.view.handleEvents(event("die", "api", { at: at - 300000, code: "1" }), t.cx);
+  t.fire();
+  t.view.handleEvents([event("die", "api", { at, code: "137" }), event("stop", "api", { at: at + 100 })].join("\n"), t.cx);
+  t.fire();
+  assert.deepEqual(titles(), ["api exited (1)"]);
+  assert.ok(!t.view.muted["api-id"], "and it isn't muted");
+});
+
+test("a stop that arrives a window after its die lifts the crash-loop mute", () => {
+  const t = makeView();
+  const at = Date.now();
+  t.view.handleEvents(event("die", "api", { at: at - 300000, code: "1" }), t.cx);
+  t.view.handleEvents(event("die", "api", { at, code: "137" }), t.cx);
+  assert.ok(t.view.muted["api-id"]);
+  t.view.handleEvents(event("stop", "api", { at: at + 100 }), t.cx);
+  assert.ok(!t.view.muted["api-id"]);
+});
+
 test("repeated event windows don't notify twice", () => {
   const t = makeView();
   const lines = event("die", "a", { code: "2" });
@@ -143,6 +164,62 @@ test("unhealthy notifies once per change", () => {
     event("health_status: unhealthy", "h", { at: at + 6000 }),
   ].join("\n"), t.cx);
   assert.deepEqual(titles(), ["h is unhealthy", "h is unhealthy"]);
+});
+
+test("unhealthy again after a restart notifies again", () => {
+  const t = makeView();
+  const at = Date.now();
+  t.view.handleEvents([
+    event("health_status: unhealthy", "db", { at }),
+    event("start", "db", { at: at + 2000 }),
+    event("health_status: unhealthy", "db", { at: at + 9000 }),
+  ].join("\n"), t.cx);
+  assert.deepEqual(titles(), ["db is unhealthy", "db is unhealthy"]);
+});
+
+test("exits during a docker outage are reported when it answers again", async () => {
+  const t = makeView();
+  await load(t, [psLine({ id: "x" }), psLine({ id: "y" })]);
+  state.exec = () => ({ code: 1, stdout: "", stderr: "Cannot connect to the Docker daemon" });
+  t.view.refresh(t.cx);
+  await t.settle();
+  assert.ok(t.view.error);
+  t.view.diffNext = true; // the outage outlasted the event history
+  await load(t, [psLine({ id: "x", state: "exited", status: "Exited (2) 1 minute ago" }), psLine({ id: "y" })]);
+  t.fire();
+  assert.deepEqual(titles(), ["x exited (2)"]);
+});
+
+test("events are asked for, and read, by the daemon's clock", async () => {
+  const t = makeView();
+  const ahead = 20; // the remote daemon's clock is 20 s ahead of ours
+  state.exec = (cmd, args) => (args[0] === "info"
+    ? { code: 0, stdout: `${new Date(Date.now() + ahead * 1000).toISOString().replace("Z", "123456Z")}\n`, stderr: "" }
+    : { code: 0, stdout: "", stderr: "" });
+  t.view.refreshContext(t.cx);
+  await t.settle();
+  assert.ok(Math.abs(t.view.clockSkew - ahead) < 1, `skew ${t.view.clockSkew}`);
+  const now = Date.now() / 1000;
+  t.view.eventsFloor = now - 10;
+  t.view.eventsUntil = now - 10;
+  t.view.refreshEvents(t.cx);
+  await t.settle();
+  const args = state.execs.find((e) => e[1] === "events");
+  const until = Number(args[args.indexOf("--until") + 1]);
+  const since = Number(args[args.indexOf("--since") + 1]);
+  assert.ok(Math.abs(until - (now - 2 + ahead)) < 1, "--until in the daemon's time");
+  assert.ok(Math.abs(since - (now - 10 + ahead)) < 1, "--since too");
+  // A stop (daemon time) is matched to our own clock's sense of now.
+  t.view.handleEvents(event("stop", "a", { at: Date.now() + ahead * 1000 }), t.cx);
+  assert.ok(Math.abs(t.view.stopped["a-id"] - Date.now()) < 1000);
+});
+
+test("a local daemon's clock is ours: no skew from the time the call took", async () => {
+  const t = makeView();
+  state.exec = (cmd, args) => ({ code: 0, stdout: args[0] === "info" ? new Date(Date.now() + 300).toISOString() : "", stderr: "" });
+  t.view.refreshContext(t.cx);
+  await t.settle();
+  assert.equal(t.view.clockSkew, 0);
 });
 
 test("after a gap, exits are found by comparing lists (143 skipped)", () => {
@@ -333,7 +410,9 @@ test("a panel that isn't drawn stops polling, and resumes when drawn", () => {
   assert.equal(t.view.active(t.cx), true);
   t.view.renderedAt = Date.now() - 20000; // Herdr hasn't drawn it for 20 s
   assert.equal(t.view.active(t.cx), false);
-  assert.equal(t.view.hidden, true);
+  assert.equal(t.view.hidden, false, "first it asks for a render");
+  assert.equal(t.view.active(t.cx), false);
+  assert.equal(t.view.hidden, true, "none came: hidden");
   t.render(); // shown again
   assert.equal(t.view.active(t.cx), true);
   assert.equal(t.view.hidden, false);
@@ -343,12 +422,27 @@ test("showing a hidden panel skips what happened meanwhile", () => {
   const t = makeView();
   t.view.renderedAt = Date.now() - 20000;
   t.view.active(t.cx);
+  t.view.active(t.cx);
   t.view.eventsUntil = Date.now() / 1000 - 600; // ten minutes hidden
   t.view.diffNext = true;
   t.render();
   t.view.active(t.cx);
   assert.equal(t.view.diffNext, false);
   assert.ok(Date.now() / 1000 - t.view.eventsFloor < 1, "events read from now on");
+});
+
+test("a shown panel that rendered late (docker was slow) isn't taken for hidden", () => {
+  const t = makeView();
+  t.render();
+  t.view.pendingExits = [{ id: "x" }];
+  t.view.diffNext = true;
+  t.view.renderedAt = Date.now() - 13000; // the poll that would have drawn it hung
+  assert.equal(t.view.active(t.cx), false);
+  t.render(); // the render that tick asked for
+  assert.equal(t.view.active(t.cx), true);
+  assert.equal(t.view.hidden, false);
+  assert.equal(t.view.pendingExits.length, 1, "pending exits are kept");
+  assert.equal(t.view.diffNext, true, "nothing was reset");
 });
 
 test("clicking a container opens its dashboard, not a logs tab", async () => {
@@ -463,4 +557,22 @@ test("no rebuild for a service compose config doesn't list", async () => {
   t.render();
   state.els.get("row-g").hover(true, t.cx);
   assert.ok(!t.render().els.has("rebuild-g"));
+});
+
+test("containers of one project started with different compose files each get rebuild and the ⋯ row", async () => {
+  const t = makeView();
+  hereFiles();
+  const one = "com.docker.compose.project=shop,com.docker.compose.service=web,com.docker.compose.project.working_dir=/w/shop,com.docker.compose.project.config_files=/w/shop/a.yml";
+  // docker ps lists web (a.yml only) first; api (a.yml and b.yml) sorts first in the group.
+  await loadCompose(t, [psLine({ id: "w", name: "shop-web-1", labels: one }), psLine({ id: "a", name: "shop-api-1", labels: COMPOSE("shop", "api") })]);
+  for (const id of ["w", "a"]) {
+    t.render();
+    state.els.get(`row-${id}`).hover(true, t.cx);
+    assert.ok(t.render().els.has(`rebuild-${id}`), id);
+    state.els.get(`row-${id}`).hover(false, t.cx);
+  }
+  t.view.moreOpen = "shop";
+  const { texts, els } = t.render();
+  assert.ok(els.has("gup-shop"));
+  assert.ok(!texts.includes("Compose files aren't on this machine"));
 });

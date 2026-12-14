@@ -125,7 +125,10 @@ follow() {
         [ -n "$3" ] && dim "$3"
         continue
       fi
-      since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+      # --since is read by the daemon's clock, which on a remote context may
+      # not be this machine's: ask the daemon what time it is.
+      since=$(docker info --format '{{.SystemTime}}' 2>/dev/null)
+      [ -n "$since" ] || since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     fi
     # Following ended: stopped, gone, ctrl-c, or docker couldn't read the logs.
     running || dim "— container stopped, waiting for it to start —"
@@ -137,17 +140,25 @@ follow() {
 
 // awk: mask(s) hides secret-looking values on a line, as maskSecrets does:
 // key=value pairs whose key names a password, secret, token or key
-// (connection strings), and passwords in URLs. Shared by Inspect and Compose.
+// (connection strings), the argument after a flag named so (--requirepass x),
+// and passwords in URLs. Shared by Inspect and Compose.
 const MASK_AWK = `  BEGIN {
     q = sprintf("%c", 39)
     kv = "(password|passwd|pwd|secret|token|api_?key|access_?key)[^=;&,\\" \\t" q "]*=[^;&,\\" \\t" q "]*"
     url = "://[^:/@ \\t]+:[^@/ \\t]+@"
+    flag = "(^|[ \\t\\"" q "])--?[a-z0-9_.-]*(password|passwd|pass|pwd|secret|token|api_?key|access_?key)[ \\t]+(" q "[^" q "]*" q "|\\"[^\\"]*\\"|[^- \\t\\"" q "][^ \\t]*)"
   }
-  function mask(s,   out, m, e) {
+  function mask(s,   out, m, e, at, len) {
     out = ""
     while (match(tolower(s), kv)) {
       m = substr(s, RSTART, RLENGTH); e = index(m, "=")
       out = out substr(s, 1, RSTART + e - 1) "••••"; s = substr(s, RSTART + RLENGTH)
+    }
+    s = out s; out = ""
+    while (match(tolower(s), flag)) {
+      at = RSTART; len = RLENGTH; m = substr(s, at, len)
+      match(m, /[^ \\t][ \\t]+/); e = RSTART + RLENGTH - 1
+      out = out substr(s, 1, at + e - 1) "••••"; s = substr(s, at + len)
     }
     s = out s; out = ""
     while (match(s, url)) {
@@ -202,9 +213,14 @@ done
   compose: `# This service's part of the compose files, as compose reads them: every
 # profile, variables filled in (so secret-looking values are masked).
 tidy='${MASK_AWK}
+  BEGIN { skip = -1 }
   {
+    # A masked value may go on over deeper-indented lines (a block scalar,
+    # say a private key): those are hidden with it.
+    match($0, /^ */); ind = RLENGTH
+    if (skip >= 0) { if ($0 ~ /^ *$/ || ind > skip) next; skip = -1 }
     u = toupper($0)
-    if (u ~ /^ *[A-Z0-9_.-]*(PASS|SECRET|TOKEN|KEY|CREDENTIAL|PRIVATE)[A-Z0-9_.-]*: ./) { i = index($0, ": "); print substr($0, 1, i + 1) "••••"; next }
+    if (u ~ /^ *[A-Z0-9_.-]*(PASS|SECRET|TOKEN|KEY|CREDENTIAL|PRIVATE)[A-Z0-9_.-]*: ./) { i = index($0, ": "); print substr($0, 1, i + 1) "••••"; skip = ind; next }
     print mask($0)
   }'
 while :; do
@@ -302,7 +318,7 @@ NETWORKS
 {{range $n, $c := .NetworkSettings.Networks}}  {{$n}}  {{$c.IPAddress}}{{if $c.Aliases}}  aliases {{join $c.Aliases ", "}}{{end}}
 {{end}}
 ENVIRONMENT
-{{range .Config.Env}}  {{.}}
+{{range .Config.Env}}  {{json .}}
 {{end}}
 LABELS
 {{range $k, $v := .Config.Labels}}  {{$k}}={{$v}}
@@ -324,6 +340,19 @@ ${MASK_AWK}  # A check'"'"'s output (a JSON string): its last non-blank line.
     sub(/^[ \\t]+/, "", x)
     return x
   }
+  # A JSON string as text. A variable comes as one (so a value with line
+  # breaks, say a private key, stays on one line and is masked whole).
+  function unjson(j,   out, i, c, d) {
+    sub(/^"/, "", j); sub(/"$/, "", j); out = ""
+    while ((i = index(j, "\\\\")) > 0) {
+      out = out substr(j, 1, i - 1); c = substr(j, i + 1, 1); j = substr(j, i + 2)
+      if (c == "n" || c == "r") out = out "\\n"
+      else if (c == "t") out = out " "
+      else if (c == "u") { d = substr(j, 1, 4); j = substr(j, 5); out = out (d == "0026" ? "&" : d == "003c" ? "<" : d == "003e" ? ">" : "?") }
+      else out = out c
+    }
+    return out j
+  }
   function head(s) {
     if (sec == "HEALTH" && codes != "") { print "  last checks:" codes; n++; if (fail != "") print "  last failure: " mask(lastline(fail)); codes = ""; fail = "" }
     if (sec != "" && !n) print "  (none)"; if (sec == "LABELS" && hidden) printf "  \\033[2m+ %d com.docker.compose.* labels\\033[0m\\n", hidden; print ""; printf "\\033[1m%s\\033[0m\\n", s; sec = s; n = 0; hidden = 0 }
@@ -332,8 +361,12 @@ ${MASK_AWK}  # A check'"'"'s output (a JSON string): its last non-blank line.
   /^ *$/ { next }
   sec == "PORTS" { k = $0; sub(/^ *[^ ]*:/, "", k); if (seen[k]++) next }
   sec == "ENVIRONMENT" {
-    i = index($0, "="); name = substr($0, 3, i - 3)
-    if (toupper(name) ~ /PASS|SECRET|TOKEN|KEY|CREDENTIAL|PRIVATE/) { print substr($0, 1, i) "••••"; n++; next }
+    v = $0; sub(/^  /, "", v); v = unjson(v)
+    i = index(v, "="); name = substr(v, 1, i - 1); n++
+    if (toupper(name) ~ /PASS|SECRET|TOKEN|KEY|CREDENTIAL|PRIVATE/) { print "  " name "=••••"; next }
+    k = split(v, parts, "\\n")
+    for (j = 1; j <= k; j++) if (j == 1 || parts[j] ~ /[^ \\t]/) print (j == 1 ? "  " : "      ") mask(parts[j])
+    next
   }
   sec == "HEALTH" && /^  @check / { codes = codes " " $2; if ($2 != 0) { fail = $0; sub(/^  @check -?[0-9]+ /, "", fail) }; next }
   sec == "LABELS" && /^  com\\.docker\\.compose\\./ { hidden++; next }
@@ -658,11 +691,12 @@ export function parseInspect(j) {
 }
 
 // Hides secret-looking values: key=value pairs whose key names a password,
-// secret, token or key (connection strings), and passwords in URLs. The
-// Inspect tab's awk does the same.
+// secret, token or key (connection strings), the argument after a flag named
+// so, and passwords in URLs. The Inspect tab's awk does the same.
 export function maskSecrets(text) {
   return String(text ?? "")
     .replace(/((?:password|passwd|pwd|secret|token|api_?key|access_?key)[^=;&,"\s']*=)[^;&,"\s']*/gi, "$1••••")
+    .replace(/((?:^|[\s'"])--?[\w.-]*(?:password|passwd|pass|pwd|secret|token|api_?key|access_?key)\s+)(?:'[^']*'|"[^"]*"|[^-\s'"]\S*)/gi, "$1••••")
     .replace(/:\/\/([^:/@\s]+):[^@/\s]+@/g, "://$1:••••@");
 }
 
@@ -952,18 +986,23 @@ export class Dashboard extends View {
     const info = this.info;
     const s = this.latest;
     const running = info?.state === "running";
+    const paused = info?.state === "paused";
+    // docker start refuses a paused container, and one that's restarting
+    // starts by itself (it can be stopped).
+    const startable = Boolean(info) && !running && !paused && info.state !== "restarting";
     const busy = this.busy;
     const label = info?.service ?? this.name;
     const sub = [info?.project, info?.image].filter(Boolean).join(" · ");
 
     const actions = h_flex().flex_none().gap(2).items_center()
       .when(Boolean(busy), (el) => el.child(div().text_size(11).text_color(t.working).child(`${busy}…`)))
-      .when(!busy && Boolean(info) && !running, (el) => el.child(this.control(t, "dash-start", "▶ start", "docker start", (cx) => this.act("start", cx), t.done)))
+      .when(!busy && startable, (el) => el.child(this.control(t, "dash-start", "▶ start", "docker start", (cx) => this.act("start", cx), t.done)))
+      .when(!busy && paused, (el) => el.child(this.control(t, "dash-unpause", "▶ unpause", "docker unpause", (cx) => this.act("unpause", cx), t.done)))
       .when(!busy && running, (el) => el
         .child(this.control(t, "dash-restart", "↻ restart", "docker restart", (cx) => this.act("restart", cx), t.working)))
       .when(!busy && this.build !== null && Boolean(info?.service), (el) => el
         .child(this.control(t, "dash-rebuild", this.build ? "⚒ rebuild" : "⤓ pull & recreate", rebuildTip(this.build, info.service), () => this.rebuild(), t.accent)))
-      .when(!busy && running, (el) => el
+      .when(!busy && (running || info?.state === "restarting"), (el) => el
         .child(this.control(t, "dash-stop", "■ stop", "docker stop", (cx) => this.act("stop", cx), t.blocked)))
       .child(this.control(t, "dash-size", "⤢", `Window size: ${SIZES[(size + 1) % SIZES.length].label} next`, (cx) => this.nextSize(cx)))
       .child(this.control(t, "dash-close", "✕", "Close (ends its logs and shell)", (cx) => {
