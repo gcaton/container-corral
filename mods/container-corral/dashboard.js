@@ -240,12 +240,22 @@ export async function beat(name, { create = true } = {}) {
   }
 }
 
+// Window sizes ⤢ steps through: px, or a share of Herdr's window. Herdr
+// windows can't be dragged bigger, so this is the way. Shared by every
+// dashboard until Herdr restarts (module code is shared between copies).
+export const SIZES = [
+  { label: "usual size", width: 760, height: 520 },
+  { label: "large", width: 0.7, height: 0.75 },
+  { label: "almost full", width: 0.95, height: 0.9 },
+];
+let size = 0;
+
 export function dashboardSpec(name, tab, address) {
   return {
     kind: "window",
     key: `corral:${name}`,
-    width: 760,
-    height: 520,
+    width: SIZES[size].width,
+    height: SIZES[size].height,
     layout: {
       type: "column",
       children: [
@@ -518,6 +528,12 @@ export class Dashboard extends View {
     });
   }
 
+  // Reopens this window (same key, same tab) at the next size.
+  nextSize(cx) {
+    size = (size + 1) % SIZES.length;
+    cx.spawn(async () => { await openDashboard(this.name, this.tab); });
+  }
+
   switchTab(tab, cx) {
     if (tab === this.tab) return;
     cx.spawn(async () => { await openDashboard(this.name, tab); });
@@ -565,6 +581,7 @@ export class Dashboard extends View {
         .child(this.control(t, "dash-rebuild", this.build ? "⚒ rebuild" : "⤓ pull & recreate", rebuildTip(this.build, info.service), () => this.rebuild())))
       .when(!busy && running, (el) => el
         .child(this.control(t, "dash-stop", "■ stop", "docker stop", (cx) => this.act("stop", cx))))
+      .child(this.control(t, "dash-size", "⤢", `Window size: ${SIZES[(size + 1) % SIZES.length].label} next`, (cx) => this.nextSize(cx)))
       .child(this.control(t, "dash-close", "✕", "Close (ends its logs and shell)", (cx) => {
         cx.spawn(async () => { await closeDashboard(this.name, this.overlay); });
       }));

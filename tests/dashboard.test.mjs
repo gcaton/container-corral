@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { loadModule, state } from "./helpers.mjs";
 import { reset } from "./stub.mjs";
 
-const { openDashboard, closeDashboard, termName, heartbeatPath } = await loadModule("dashboard.js");
+const { openDashboard, closeDashboard, termName, heartbeatPath, dashboardSpec } = await loadModule("dashboard.js");
 
 // A fake hc: `ls` lists `live`, `run` answers with `address` (or fails).
 function fakeHc({ live = [], address = "t30", fail = null } = {}) {
@@ -437,4 +437,28 @@ test("switching tabs while rebuild support is being checked doesn't lose the but
   await b.settle();
   await b.settle();
   assert.ok(b.render().els.has("dash-rebuild"));
+});
+
+test("⤢ steps the window through three sizes, kept across tab switches", async () => {
+  const t = await makeDashboard({ dashboard: "size-api-1", tab: "logs", overlay: "o7" });
+  fakeDocker();
+  fakeHc({ address: "t31", live: [] });
+  const size = () => [state.overlays.at(-1).width, state.overlays.at(-1).height];
+  assert.deepEqual([dashboardSpec("x", "logs", "t1").width, dashboardSpec("x", "logs", "t1").height], [760, 520], "starts at the usual size");
+  t.render();
+  t.click("dash-size");
+  await t.settle();
+  assert.equal(state.overlays.at(-1).key, "corral:size-api-1");
+  assert.equal(state.overlays.at(-1).layout.children[0].content.props.tab, "logs", "same tab");
+  assert.deepEqual(size(), [0.7, 0.75]);
+  t.click("dash-tab-shell");
+  await t.settle();
+  assert.deepEqual(size(), [0.7, 0.75], "a tab switch keeps the size");
+  assert.match(t.render().els.get("dash-size").tip, /almost full/i, "the tooltip names the next size");
+  t.click("dash-size");
+  await t.settle();
+  assert.deepEqual(size(), [0.95, 0.9]);
+  t.click("dash-size");
+  await t.settle();
+  assert.deepEqual(size(), [760, 520], "and back");
 });
