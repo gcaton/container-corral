@@ -427,12 +427,35 @@ export const SIZES = [
 ];
 let size = 0;
 
-export function dashboardSpec(name, tab, address) {
+// A size in px: a share is of Herdr's window (the viewport).
+const px = (v, whole) => (v <= 1 ? v * whole : v);
+
+// Where a window resized from `frame` (the header's bounds, in Herdr's window)
+// goes so its top-right corner stays put, and with it ⤢, which sits a fixed
+// distance from that corner: you can press it again without finding it.
+// Kept on screen; null when the frame or viewport isn't known.
+export function anchoredAt(frame, viewport, sizeIndex) {
+  if (!frame || !viewport) return null;
+  const w = px(SIZES[sizeIndex].width, viewport.width);
+  const h = px(SIZES[sizeIndex].height, viewport.height);
+  const x = Math.min(frame.x + frame.width - w, viewport.width - w);
+  const y = Math.min(frame.y, viewport.height - h);
+  return { x: Math.round(Math.max(0, x)), y: Math.round(Math.max(0, y)) };
+}
+
+// Herdr puts a keyed window back where that key last was, over `at`. So a
+// resize that moves the window opens it under a fresh key (the generation is
+// module-level, shared by the copies, so tab switches find the window).
+const GENERATION = new Map();
+export const windowKey = (name) => (GENERATION.has(name) ? `corral:${name}#${GENERATION.get(name)}` : `corral:${name}`);
+
+export function dashboardSpec(name, tab, address, at) {
   return {
     kind: "window",
-    key: `corral:${name}`,
+    key: windowKey(name),
     width: SIZES[size].width,
     height: SIZES[size].height,
+    ...(at ? { at } : {}),
     layout: {
       type: "column",
       children: [
@@ -444,13 +467,19 @@ export function dashboardSpec(name, tab, address) {
 }
 
 // Opens (or switches) this container's window to a tab; its overlay id, or null.
-export async function openDashboard(name, tab = "logs") {
+// With `at` and `replace` (the open window's id), the window moves there: it
+// opens under a fresh key (see windowKey) and the old one closes, at the last
+// moment, since the header that asked is in it.
+export async function openDashboard(name, tab = "logs", at = null, replace = null) {
   await beat(name); // before the wrapper's first check
   const kind = termKind(tab);
   if (kind === "view") await setTab(name, tab);
   const address = await ensureTerminal(name, kind, TAB_LABEL[tab]);
   if (!address) return null;
-  return openOverlay(dashboardSpec(name, tab, address));
+  if (!(at && replace)) return openOverlay(dashboardSpec(name, tab, address, at));
+  GENERATION.set(name, (GENERATION.get(name) ?? 0) + 1);
+  closeOverlay(replace);
+  return openOverlay(dashboardSpec(name, tab, address, at));
 }
 
 export async function closeDashboard(name, overlayId) {
@@ -808,10 +837,13 @@ export class Dashboard extends View {
     });
   }
 
-  // Reopens this window (same key, same tab) at the next size.
+  // Reopens this window (same key, same tab) at the next size, its top-right
+  // corner (and ⤢) where it was.
   nextSize(cx) {
     size = (size + 1) % SIZES.length;
-    cx.spawn(async () => { await openDashboard(this.name, this.tab); });
+    const at = anchoredAt(this.frame, this.viewport, size);
+    const overlay = this.overlay;
+    cx.spawn(async () => { await openDashboard(this.name, this.tab, at, overlay); });
   }
 
   // Between view tabs only the tab file changes (no window rebuild, no flash);
@@ -860,6 +892,9 @@ export class Dashboard extends View {
 
   render(_cx) {
     const t = theme();
+    // Herdr's window size, for ⤢: shares of it become px. Measurements are
+    // legal from render.
+    try { this.viewport = globalThis.window?.viewport_size?.() ?? this.viewport; } catch { /* keep the last */ }
     const info = this.info;
     const s = this.latest;
     const running = info?.state === "running";
@@ -939,8 +974,11 @@ export class Dashboard extends View {
       }));
 
     // A thin band across the top in the state's color.
-    return v_flex().size_full().px(12).pt(10).pb(0).gap(8).bg(t.chrome).text_color(t.foreground)
+    // The pointer crosses the header on its way to ⤢: its bounds say where
+    // the window is, which ⤢ needs to keep its corner in place.
+    return v_flex().id("dash-header").size_full().px(12).pt(10).pb(0).gap(8).bg(t.chrome).text_color(t.foreground)
       .border_t(2).border_color(stateColor)
+      .on_mouse_move((e) => { if (e?.bounds) this.frame = e.bounds; })
       .child(title)
       .child(charts)
       .child(facts)

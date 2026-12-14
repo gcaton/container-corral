@@ -649,3 +649,37 @@ test("the header's status pill says the state", async () => {
   assert.ok(r.els.has("dash-status"));
   assert.ok(r.texts.some((x) => /^Exited \(0\)/.test(x)));
 });
+
+test("⤢ keeps the window's top-right corner, and so itself, in place", async () => {
+  const { anchoredAt } = await loadModule("dashboard.js");
+  const frame = { x: 900, y: 180, width: 760, height: 172 };
+  const view = { width: 2500, height: 1300 };
+  // large is 0.7 × 2500 = 1750 wide: its right edge stays at 1700 + 760.
+  assert.deepEqual(anchoredAt({ x: 1700, y: 180, width: 760, height: 172 }, view, 1), { x: 710, y: 180 });
+  assert.deepEqual(anchoredAt({ x: 700, y: 100, width: 1750, height: 975 }, view, 0), { x: 1690, y: 100 }, "and back");
+  assert.deepEqual(anchoredAt(frame, view, 1), { x: 0, y: 180 }, "kept on screen at the left");
+  assert.deepEqual(anchoredAt({ x: 1000, y: 900, width: 760, height: 172 }, view, 1), { x: 10, y: 325 }, "and at the bottom");
+  assert.equal(anchoredAt(null, view, 1), null);
+  assert.equal(anchoredAt(frame, null, 1), null);
+});
+
+test("⤢ moves the window under a fresh key, closing the old, and tab switches follow it", async () => {
+  const t = await makeDashboard({ dashboard: "move-api-1", tab: "logs", overlay: "o9" });
+  fakeDocker();
+  fakeHc({ address: "t31", live: [] });
+  t.render();
+  t.view.frame = { x: 1700, y: 180, width: 760, height: 172 };
+  t.view.viewport = { width: 2500, height: 1300 };
+  const before = state.overlays.length;
+  t.click("dash-size");
+  await t.settle();
+  const spec = state.overlays.at(-1);
+  assert.equal(state.overlays.length, before + 1);
+  assert.equal(spec.key, "corral:move-api-1#1", "a key with no remembered spot");
+  assert.ok(spec.at.x < 1700 && spec.at.y === 180, "grows to the left, top kept");
+  assert.ok(state.closed.includes("o9"), "the old window closes");
+  t.click("dash-tab-shell");
+  await t.settle();
+  assert.equal(state.overlays.at(-1).key, "corral:move-api-1#1", "a tab switch reopens the same window");
+  assert.equal(state.overlays.at(-1).at, undefined, "where it is");
+});
