@@ -164,11 +164,13 @@ function parseLabels(text) {
   return labels;
 }
 
+// "Up 2 minutes (unhealthy)" → "unhealthy"; null when there's no healthcheck.
 function parseHealth(status) {
   const m = /\((healthy|unhealthy|health: starting)\)/.exec(status ?? "");
   return m ? (m[1] === "health: starting" ? "starting" : m[1]) : null;
 }
 
+// "Exited (137) 3 seconds ago" → "137"
 function exitCode(status) {
   return /Exited \((\d+)\)/.exec(status ?? "")?.[1] ?? null;
 }

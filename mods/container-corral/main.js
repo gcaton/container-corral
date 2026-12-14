@@ -44,14 +44,6 @@ const EXIT_MAX_WAIT_MS = 30000;
 const groupKey = (name) => `\u0001${name}`;
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-
-
-
-
-// "Up 2 minutes (unhealthy)" → "unhealthy"; null when there's no healthcheck.
-
-// "Exited (137) 3 seconds ago" → "137"
-
 // docker's "Up About a minute (health: starting)" → "Up 1 min (starting)":
 // the units the dashboard's status uses.
 function shortStatus(status) {
@@ -99,9 +91,6 @@ function isProblem(c, oom = false) {
 function span(ms) {
   return ms < 60000 ? `${Math.max(1, Math.round(ms / 1000))} s` : `${Math.round(ms / 60000)} min`;
 }
-
-
-
 
 // `docker stats` lines → { [name]: "0.4% · 12.3MiB" }
 function parseStats(stdout) {

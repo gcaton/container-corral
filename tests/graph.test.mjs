@@ -320,9 +320,68 @@ test("a failed compose config shows its error and a refresh, and no notification
   t.click("g-refresh");
   await t.settle();
   const { texts, els } = t.render();
-  assert.ok(texts.some((x) => x.includes("bad indent")));
+  assert.ok(texts.some((x) => x.includes("docker compose couldn't read this project's files")));
   assert.ok(els.has("g-refresh") && !els.has("gn-web"));
   assert.equal(state.notes.length, 0);
+});
+
+test("compose's own error text is never shown: it can quote an environment value", async () => {
+  const t = await open({ web: {} });
+  // What compose really prints for DB_PASSWORD: "hunter2${oops".
+  t.answers.config = { code: 1, stdout: "", stderr: "invalid interpolation format for services.api.environment.DB_PASSWORD.\nYou may need to escape any $ with another $.\nhunter2${oops" };
+  t.render();
+  t.click("g-refresh");
+  await t.settle();
+  const { texts, els } = t.render();
+  const all = JSON.stringify([texts, [...els.values()].map((e) => e.tip)]);
+  assert.ok(!all.includes("hunter2"));
+  assert.ok(all.includes("/p"), "it says where to run compose config to see why");
+  t.answers.config = { code: 0, stdout: "not json: hunter2", stderr: "" };
+  t.click("g-refresh");
+  await t.settle();
+  assert.ok(!JSON.stringify(t.render().texts).includes("hunter2"));
+});
+
+test("a failure while working the graph out shows a line, not an empty or old picture", async () => {
+  const t = await open({ web: dep("api"), api: {} });
+  t.view.build = () => { throw new Error("boom hunter2"); };
+  t.render();
+  t.click("g-refresh");
+  await t.settle();
+  const { texts, els } = t.render();
+  assert.ok(texts.includes("Couldn't work out this project's graph."));
+  assert.ok(!els.has("gn-web"));
+  assert.ok(!JSON.stringify(texts).includes("hunter2"));
+});
+
+test("services named like built-in object members are ordinary services", async () => {
+  const t = await open({ constructor: dep("toString"), toString: {}, valueOf: {}, __proto__x: {} },
+    [box("constructor"), box("valueOf")]);
+  const { els } = t.render();
+  assert.ok(els.has("gn-constructor") && els.has("gn-toString") && els.has("gn-valueOf"));
+  assert.match(els.get("gn-constructor").tip, /running/);
+  assert.match(els.get("gn-toString").tip, /not created/);
+  assert.deepEqual(t.view.drawnEdges().map((e) => `${e.from}>${e.to}`), ["constructor>toString"]);
+});
+
+test("a hub that uses another hub carries its tag too", async () => {
+  const users = [..."abcdef"];
+  const t = await open({ ...Object.fromEntries(users.map((n) => [n, dep("db", "log")])), log: dep("db"), db: {} });
+  const { els } = t.render();
+  assert.ok(els.has("gh-log") && els.has("gh-db"));
+  assert.equal(els.get("gt-log-db").tip, "depends on db");
+});
+
+test("leaving a tag while still on its box goes back to the box's highlight", async () => {
+  const t = await open({ ...hubServices() });
+  t.render();
+  t.hover("gn-a");
+  t.hover("gt-a-db");
+  assert.deepEqual(t.view.drawnEdges().filter((e) => e.lit).map((e) => `${e.from}>${e.to}`), ["a>db"]);
+  t.hover("gt-a-db", false);
+  assert.deepEqual(t.view.drawnEdges().map((e) => `${e.from}>${e.to}:${e.lit}`), ["web>a:true"]);
+  t.hover("gn-a", false);
+  assert.deepEqual(t.view.drawnEdges().map((e) => e.lit), [false]);
 });
 
 test("no edges: the boxes and the 'No links are declared' line", async () => {

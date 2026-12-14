@@ -93,7 +93,7 @@ export function layoutGraph(graph, hubMin = HUB_MIN) {
 
   // Longest path to a sink; an edge back to a service still being walked
   // closes a cycle and is left out.
-  const rank = {};
+  const rank = Object.create(null); // not {}: a service may be called "constructor"
   const walking = new Set();
   const kept = Object.fromEntries(placed.map((n) => [n, []]));
   const walk = (n) => {
@@ -216,9 +216,11 @@ export class Graph extends View {
     this.placed = null;
     this.error = null;
     this.loading = false;
-    this.containers = {}; // service → its containers
+    this.containers = Object.create(null); // service → its containers
     this.stale = false; // the last docker ps failed
-    this.hover = null; // { box } | { hub } | { tag: [service, hub] }
+    // What the pointer is on. A tag sits inside its box, so both can be set:
+    // the tag wins, and leaving it falls back to the box.
+    this.over = { box: null, hub: null, tag: null };
     this.focus = cx.focus_handle();
     if (checking()) return;
     this.focus.focus();
@@ -231,23 +233,43 @@ export class Graph extends View {
   load(cx) {
     if (this.loading) return;
     this.loading = true;
-    this.hover = null;
+    this.clearHover();
     cx.notify();
     cx.spawn(async (cx) => {
       const r = await composeConfig(this.project, this.info);
       this.loading = false;
+      this.layout = null;
+      this.placed = null;
+      this.clearHover();
+      // Never compose's own words (r.error): its errors can quote the
+      // environment value they choke on.
+      this.error = r.config ? null
+        : `docker compose couldn't read this project's files. Run "docker compose config" in ${this.info?.dir ?? "its folder"} to see why.`;
       if (r.config) {
-        this.error = null;
-        this.layout = layoutGraph(composeGraph(r.config));
-        this.placed = place(this.layout);
-      } else {
-        this.error = r.error;
-        this.layout = null;
-        this.placed = null;
+        try {
+          this.layout = this.build(r.config);
+          this.placed = place(this.layout);
+        } catch {
+          this.layout = null;
+          this.error = "Couldn't work out this project's graph.";
+        }
       }
-      this.hover = null;
       cx.notify();
     });
+  }
+
+  build(config) {
+    return layoutGraph(composeGraph(config));
+  }
+
+  // { tag: [service, hub] } | { hub } | { box } | null: what's highlighted.
+  get hover() {
+    const o = this.over;
+    return o.tag ? { tag: o.tag } : o.hub ? { hub: o.hub } : o.box ? { box: o.box } : null;
+  }
+
+  clearHover() {
+    this.over = { box: null, hub: null, tag: null };
   }
 
   // Container states; the compose files are not read here.
@@ -259,7 +281,7 @@ export class Graph extends View {
         const r = await exec("docker", ["ps", "-a", "--no-trunc", "--filter", `label=com.docker.compose.project=${this.project}`,
           "--format", "{{json .}}"], { timeout: 10000 });
         if (r.code !== 0) throw new Error("docker ps failed");
-        const by = {};
+        const by = Object.create(null);
         for (const c of parsePs(r.stdout)) if (c.service) (by[c.service] ??= []).push(c);
         this.containers = by;
         this.stale = false;
@@ -297,11 +319,22 @@ export class Graph extends View {
     return name === mine || this.layout.uses[mine]?.includes(name) || this.layout.usedBy[mine]?.includes(name);
   }
 
-  setHover(next, on, cx) {
-    const same = JSON.stringify(this.hover) === JSON.stringify(next);
-    if (on) this.hover = next;
-    else if (same) this.hover = null;
+  // kind: "box" | "hub" | "tag". Leaving only clears what was left.
+  setHover(kind, value, on, cx) {
+    const same = JSON.stringify(this.over[kind]) === JSON.stringify(value);
+    if (on) this.over[kind] = value;
+    else if (same) this.over[kind] = null;
     cx.notify();
+  }
+
+  // The dots for the hubs a service uses, in its hub's color: filled for
+  // "depends on", a ring for "mentions".
+  tags(t, name) {
+    return h_flex().flex_none().gap(3)
+      .children(this.layout.tags[name].map((tag) => div().id(`gt-${name}-${tag.hub}`).w(8).h(8).rounded(4)
+        .map((d) => (tag.kind === "depends" ? d.bg(this.hubColor(t, tag.hub)) : d.border_1().border_color(this.hubColor(t, tag.hub))))
+        .tooltip(`${tag.kind === "depends" ? "depends on" : "mentions"} ${tag.hub}`)
+        .on_hover((h, cx) => this.setHover("tag", [name, tag.hub], h, cx))));
   }
 
   close() {
@@ -354,7 +387,7 @@ export class Graph extends View {
       .when(!lit, (el) => el.opacity(0.3))
       .when(Boolean(s.one), (el) => el.cursor_pointer())
       .tooltip(this.tip(name, s.line))
-      .on_hover((h, cx) => this.setHover({ box: name }, h, cx))
+      .on_hover((h, cx) => this.setHover("box", name, h, cx))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => {
         cx.stop_propagation();
@@ -366,11 +399,7 @@ export class Graph extends View {
           .child(div().min_w(0).truncate().text_size(12).child(name))
           .when(Boolean(s.count), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.muted).child(s.count))))
         .when(Boolean(s.ports), (el) => el.child(div().truncate().text_size(10).text_color(t.dim).child(s.ports))))
-      .when(this.layout.tags[name].length > 0, (el) => el.child(h_flex().flex_none().gap(3)
-        .children(this.layout.tags[name].map((tag) => div().id(`gt-${name}-${tag.hub}`).w(8).h(8).rounded(4)
-          .map((d) => (tag.kind === "depends" ? d.bg(this.hubColor(t, tag.hub)) : d.border_1().border_color(this.hubColor(t, tag.hub))))
-          .tooltip(`${tag.kind === "depends" ? "depends on" : "mentions"} ${tag.hub}`)
-          .on_hover((h, cx) => this.setHover({ tag: [name, tag.hub] }, h, cx))))));
+      .when(this.layout.tags[name].length > 0, (el) => el.child(this.tags(t, name)));
   }
 
   hub(t, h) {
@@ -383,7 +412,7 @@ export class Graph extends View {
       .when(!lit, (el) => el.opacity(0.3))
       .when(Boolean(s.one), (el) => el.cursor_pointer())
       .tooltip(`${this.tip(h.name, s.line)}\nHover to draw its links`)
-      .on_hover((on, cx) => this.setHover({ hub: h.name }, on, cx))
+      .on_hover((on, cx) => this.setHover("hub", h.name, on, cx))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => {
         cx.stop_propagation();
@@ -393,6 +422,7 @@ export class Graph extends View {
       .child(v_flex().flex_1().min_w(0)
         .child(div().truncate().text_size(12).text_color(color).child(h.name))
         .child(div().truncate().text_size(10).text_color(t.dim).child(`used by ${h.count}`)))
+      .when(this.layout.tags[h.name].length > 0, (el) => el.child(this.tags(t, h.name)))
       .child(div().flex_none().w(7).h(7).rounded(4).bg(s.color).when(this.stale, (el) => el.opacity(0.4)));
   }
 
