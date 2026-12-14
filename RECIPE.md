@@ -1,6 +1,6 @@
 # Container Corral
 
-A panel docked on the right that lists this machine's Docker containers live, grouped by compose project. Each row shows a coloured status dot, the service name, uptime or exit status, CPU and memory, and published ports you can click. Hovering a row or project shows buttons to stop, start, restart, remove, follow logs or open a shell, and notifications report containers that crash, keep crashing or turn unhealthy. Clicking a container opens its dashboard: a floating window with live CPU and memory charts and the container's facts over a real terminal, with tabs for logs, shell, processes and inspect.
+A panel docked on the right that lists this machine's Docker containers live, grouped by compose project, and a dashboard for each container. Each row shows a coloured status dot, the service name, uptime or exit status, CPU and memory, and ports you can click; hover buttons stop, start, restart, rebuild, remove, follow logs or open a shell, and notifications report containers that crash, keep crashing or turn unhealthy. Clicking a container opens its dashboard: a floating window with live CPU, memory and network charts, why it stopped (exit code in words, out of memory) or what its failing health check said, and a real terminal with tabs for Logs, Errors, Shell, Processes, Inspect, Changes and Compose (secrets masked).
 
 ![Container Corral](preview.png)
 

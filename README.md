@@ -1,6 +1,6 @@
 # Container Corral
 
-A [Herdr](https://herdr.dev) side panel that lists your Docker containers live, grouped by compose project.
+A [Herdr](https://herdr.dev) side panel that lists your Docker containers live, grouped by compose project, with a dashboard for each container: live charts, why it stopped, and its logs, errors, shell, processes, inspect, changes and compose config in tabs.
 
 ![The panel, and a container's dashboard](preview.png)
 
@@ -21,7 +21,13 @@ With the panel focused: `/` filter, `↓`/`j` and `↑`/`k` move, `enter` the da
 
 ## Install
 
-Ask Herdr's agent to add it (with this repo's link, or `herdr.dev/mods/gcaton/container-corral`), or copy the folder yourself:
+It's in the [Herdr mod gallery](https://herdr.dev/gallery/?type=mods). Paste this to Herdr's agent:
+
+```
+Read ~/.config/herdr-app/AGENTS.md, then add this mod: herdr.dev/mods/gcaton/container-corral
+```
+
+or copy the folder yourself:
 
 ```sh
 git clone https://github.com/gcaton/container-corral
