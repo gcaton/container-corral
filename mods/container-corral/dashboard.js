@@ -8,9 +8,11 @@
 // never ends by itself; it ends its process group once the header's heartbeat
 // file goes stale, so a window closed any way leaves nothing running.
 
-import { appHome } from "herdr";
+import { appHome, exec, hc, notify, openOverlay, closeOverlay } from "herdr";
+import { errText } from "./common.js";
 
 export const TABS = ["logs", "shell", "top", "inspect"];
+export const HEADER_PX = 150;
 export const TAB_LABEL = { logs: "Logs", shell: "Shell", top: "Processes", inspect: "Inspect" };
 
 // FNV-1a, 32-bit, over UTF-16 code units: 8 hex chars.
@@ -78,4 +80,90 @@ done
 
 export function wrapperScript(tab) {
   return PRELUDE + BODY[tab];
+}
+
+// Terminals Herdr still runs, or [] when hc can't say.
+async function liveTerminals() {
+  try {
+    const r = await hc(["ls", "--json"]);
+    if (r.code !== 0) return [];
+    return (JSON.parse(r.stdout).terminals ?? []).filter((t) => t.state === "live");
+  } catch {
+    return [];
+  }
+}
+
+// The address of the terminal showing this container's tab, started if it
+// isn't running yet; null (after telling the user) when it can't start.
+export async function ensureTerminal(name, tab) {
+  const want = termName(name, tab);
+  const found = (await liveTerminals()).find((t) => t.name === want);
+  if (found) return found.address;
+  let r = null;
+  let err = null;
+  try {
+    r = await hc(["run", "--bg", "--json", "--no-parent", "--rm", "--name", want, "--",
+      "sh", "-c", wrapperScript(tab), "sh", heartbeatPath(name), name]);
+    if (r.code === 0) return JSON.parse(r.stdout).address;
+  } catch (e) {
+    err = e;
+  }
+  notify({ title: `Couldn't open ${TAB_LABEL[tab]}`, body: errText(r, err), level: "error" });
+  return null;
+}
+
+// Marks this container's dashboard as open: its wrappers end once this file
+// is older than 20 s.
+const madeDirs = new Set();
+export async function beat(name) {
+  const file = heartbeatPath(name);
+  const dir = file.slice(0, file.lastIndexOf("/"));
+  try {
+    if (!madeDirs.has(dir)) {
+      await exec("mkdir", ["-p", dir]);
+      madeDirs.add(dir);
+    }
+    await exec("touch", [file]);
+  } catch {
+    // The wrappers end without a heartbeat; nothing better to do here.
+  }
+}
+
+export function dashboardSpec(name, tab, address) {
+  return {
+    kind: "window",
+    key: `corral:${name}`,
+    width: 760,
+    height: 520,
+    layout: {
+      type: "column",
+      children: [
+        { type: "block", size: { px: HEADER_PX }, content: { mod: "container-corral", props: { dashboard: name, tab } } },
+        { type: "block", content: { terminal: address } },
+      ],
+    },
+  };
+}
+
+// Opens (or switches) this container's window to a tab; its overlay id, or null.
+export async function openDashboard(name, tab = "logs") {
+  await beat(name); // before the wrapper's first check
+  const address = await ensureTerminal(name, tab);
+  if (!address) return null;
+  return openOverlay(dashboardSpec(name, tab, address));
+}
+
+export async function closeDashboard(name, overlayId) {
+  try {
+    await exec("rm", ["-f", heartbeatPath(name)]);
+  } catch {
+    // The wrappers still end once the file is stale.
+  }
+  const prefix = `corral-${hashName(name)}-`;
+  for (const t of await liveTerminals()) {
+    if (t.name?.startsWith(prefix)) {
+      try { await hc(["kill", t.address]); } catch { /* ends with its heartbeat */ }
+    }
+  }
+  if (overlayId) closeOverlay(overlayId);
 }
