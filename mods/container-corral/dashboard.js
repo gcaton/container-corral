@@ -1,6 +1,7 @@
 // The container dashboard: a floating window per container, with a live header
 // (this mod, given `dashboard` in its props) over a real terminal that shows
-// the chosen tab: logs, shell, processes or inspect.
+// the chosen tab: logs, errors, shell, processes, history, inspect, changes or
+// compose.
 //
 // Each tab runs in a terminal of its own, started without a Herdr tab and
 // found again by name, so nothing about them lives in the header (Herdr
@@ -13,9 +14,12 @@ import { v_flex, h_flex } from "gpui-base";
 import { appHome, exec, hc, notify, openOverlay, closeOverlay, theme, checking, props, run } from "herdr";
 import { STATE_COLOR, errText, portUrl, remoteHost, filesHere, composeBuilds, rebuildTab, rebuildTip } from "./common.js";
 
-export const TABS = ["logs", "shell", "top", "inspect"];
+export const TABS = ["logs", "errors", "shell", "top", "history", "inspect", "changes", "compose"];
 export const HEADER_PX = 150;
-export const TAB_LABEL = { logs: "Logs", shell: "Shell", top: "Processes", inspect: "Inspect" };
+export const TAB_LABEL = {
+  logs: "Logs", errors: "Errors", shell: "Shell", top: "Processes", history: "History",
+  inspect: "Inspect", changes: "Changes", compose: "Compose",
+};
 
 // FNV-1a, 32-bit, over UTF-16 code units: 8 hex chars.
 export function hashName(name) {
@@ -53,6 +57,29 @@ running() { [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = 
 dim() { printf '\\033[2m%s\\033[0m\\n' "$1"; }
 `;
 
+// awk: mask(s) hides secret-looking values on a line, as maskSecrets does:
+// key=value pairs whose key names a password, secret, token or key
+// (connection strings), and passwords in URLs. Shared by Inspect and Compose.
+const MASK_AWK = `  BEGIN {
+    q = sprintf("%c", 39)
+    kv = "(password|passwd|pwd|secret|token|api_?key|access_?key)[^=;&,\\" \\t" q "]*=[^;&,\\" \\t" q "]*"
+    url = "://[^:/@ \\t]+:[^@/ \\t]+@"
+  }
+  function mask(s,   out, m, e) {
+    out = ""
+    while (match(tolower(s), kv)) {
+      m = substr(s, RSTART, RLENGTH); e = index(m, "=")
+      out = out substr(s, 1, RSTART + e - 1) "••••"; s = substr(s, RSTART + RLENGTH)
+    }
+    s = out s; out = ""
+    while (match(s, url)) {
+      m = substr(s, RSTART, RLENGTH); e = index(substr(m, 4), ":")
+      out = out substr(s, 1, RSTART + 2 + e) "••••@"; s = substr(s, RSTART + RLENGTH)
+    }
+    return out s
+  }
+`;
+
 const BODY = {
   // Follows the logs; when the container stops (or is removed, or is being
   // recreated) waits for one with this name to run, then follows from then on.
@@ -66,6 +93,135 @@ while :; do
   running || dim "— container stopped, waiting for it to start —"
   sleep "$tick"
   until running; do sleep "$tick"; done
+done
+`,
+  errors: `# The logs, only lines that look like trouble: errors in red, warnings in
+# yellow. Follows like the Logs tab, through stops and recreates.
+pick='
+  { l = tolower($0) }
+  l ~ /error|fail|fatal|panic|exception|traceback|critical/ { printf "\\033[31m%s\\033[0m\\n", $0; fflush(); next }
+  l ~ /warn/ { printf "\\033[33m%s\\033[0m\\n", $0; fflush() }
+'
+dim "— lines with error, fail, fatal, panic, exception, traceback, critical or warn: from the last 2000 lines, then live —"
+since=
+while :; do
+  if docker inspect "$name" >/dev/null 2>&1; then
+    docker logs -f --tail 2000 \${since:+--since "$since"} "$name" 2>&1 | awk "$pick"
+    since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  fi
+  running || dim "— container stopped, waiting for it to start —"
+  sleep "$tick"
+  until running; do sleep "$tick"; done
+done
+`,
+  history: `# This container's events over the last day, oldest first, in words. Health
+# checks add exec_* events (three per check); those and other noise are left out.
+words='
+  function meaning(c) {
+    if (c == 0) return "finished normally"
+    if (c == 137) return "killed (SIGKILL, or out of memory)"
+    if (c == 143) return "stopped (SIGTERM)"
+    if (c == 139) return "crashed (segfault)"
+    if (c == 130) return "interrupted (Ctrl-C)"
+    if (c == 127) return "command not found"
+    if (c == 126) return "command can not be run"
+    if (c == 125) return "docker could not run it"
+    if (c > 128 && c < 160) return "ended by signal " (c - 128)
+    return "error"
+  }
+  {
+    t = $1; rest = substr($0, length($1) + 2)
+    split(rest, f, "|"); a = f[1]; code = f[2]; sig = f[3]; img = f[4]
+    red = "\\033[31m"; yel = "\\033[33m"; grn = "\\033[32m"; dm = "\\033[2m"; off = "\\033[0m"
+    if (a ~ /^(exec_|attach|detach|resize|top|export|commit|copy|archive|extract)/) next
+    if (a == "create") s = "created" (img != "" ? " (" img ")" : "")
+    else if (a == "start") s = grn "started" off
+    else if (a == "restart") s = yel "restarted" off
+    else if (a == "die") s = ((code == 0 || code == 143) ? dm : red) "died: exit " code ", " meaning(code + 0) off
+    else if (a == "oom") s = red "out of memory (OOM)" off
+    else if (a == "kill") s = dm "sent signal " sig off
+    else if (a == "stop") s = dm "stopped" off
+    else if (a == "destroy") s = dm "removed" off
+    else if (a ~ /^health_status: /) { h = substr(a, 16); s = (h == "healthy" ? grn : h == "unhealthy" ? red : yel) "health: " h off }
+    else if (a == "pause") s = yel "paused" off
+    else if (a == "unpause") s = "unpaused"
+    else s = a
+    print t, s; n++
+  }
+  END { if (!n) print 0, "\\033[2mno events for it in the last 24 h\\033[0m" }
+'
+stamp() { date -d "@$1" '+%a %H:%M:%S' 2>/dev/null || date -r "$1" '+%a %H:%M:%S'; }
+while :; do
+  printf '\\033[H\\033[2J'
+  dim "— its events over the last 24 h, oldest first (docker keeps only its most recent events). Enter: refresh —"
+  echo
+  docker events --since 24h --until "$(date +%s)" --filter "container=$name" \\
+    --format '{{.Time}} {{.Action}}|{{index .Actor.Attributes "exitCode"}}|{{index .Actor.Attributes "signal"}}|{{index .Actor.Attributes "image"}}' |
+    awk "$words" | while read -r t s; do
+      if [ "$t" = 0 ]; then printf '%s\\n' "$s"; else printf '%s  %s\\n' "$(stamp "$t")" "$s"; fi
+    done
+  read _
+done
+`,
+  changes: `# What the container changed since it started from its image (docker diff):
+# counts, then the list (the first 200 here, all of them in the pager).
+while :; do
+  printf '\\033[H\\033[2J'
+  if out=$(docker diff "$name" 2>&1); then
+    printf '%s\\n' "$out" | awk '
+      NF == 0 { next }
+      { n++; kind[n] = $1; path[n] = substr($0, 3) }
+      $1 == "A" { a++ } $1 == "C" { c++ } $1 == "D" { d++ }
+      END {
+        printf "%d added, %d changed, %d deleted since it started from its image\\n\\n", a, c, d
+        for (i = 1; i <= n && i <= 200; i++) {
+          if (kind[i] == "A") printf "\\033[32m+ %s\\033[0m\\n", path[i]
+          else if (kind[i] == "D") printf "\\033[31m- %s\\033[0m\\n", path[i]
+          else printf "\\033[2m~ %s\\033[0m\\n", path[i]
+        }
+        if (n > 200) printf "\\033[2m… and %d more\\033[0m\\n", n - 200
+      }'
+  else
+    printf '%s\\n' "$out"
+  fi
+  echo
+  dim "— Enter: refresh. l then Enter: the whole list in the pager —"
+  read ans
+  case "$ans" in l*|L*) docker diff "$name" 2>&1 | \${PAGER:-less} ;; esac
+done
+`,
+  compose: `# This service's part of the compose files, as compose reads them: every
+# profile, variables filled in (so secret-looking values are masked).
+tidy='${MASK_AWK}
+  {
+    u = toupper($0)
+    if (u ~ /^ *[A-Z0-9_.-]*(PASS|SECRET|TOKEN|KEY|CREDENTIAL|PRIVATE)[A-Z0-9_.-]*: ./) { i = index($0, ": "); print substr($0, 1, i + 1) "••••"; next }
+    print mask($0)
+  }'
+while :; do
+  printf '\\033[H\\033[2J'
+  info=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.project.config_files"}}|{{index .Config.Labels "com.docker.compose.project.environment_file"}}|{{index .Config.Labels "com.docker.compose.service"}}' "$name" 2>/dev/null)
+  IFS='|' read -r project dir files envs service <<END
+$info
+END
+  if [ -z "$project" ]; then
+    echo "Not a compose container (or it's gone): no compose project label."
+  else
+    set -- -p "$project" --project-directory "$dir"
+    missing=
+    old=$IFS; IFS=,
+    for f in $files; do [ -f "$f" ] || missing=$f; set -- "$@" -f "$f"; done
+    for e in $envs; do [ -f "$e" ] && set -- "$@" --env-file "$e"; done
+    IFS=$old
+    if [ -n "$missing" ]; then
+      echo "$missing isn't on this machine, so compose can't read this project here."
+    else
+      docker compose "$@" --profile '*' config "$service" 2>&1 | awk "$tidy" | \${PAGER:-less}
+    fi
+  fi
+  echo
+  dim "— Enter: show it again —"
+  read _
 done
 `,
   shell: `while :; do
@@ -145,25 +301,7 @@ HEALTH
 {{end}}
 '
 tidy='
-  BEGIN {
-    q = sprintf("%c", 39)
-    kv = "(password|passwd|pwd|secret|token|api_?key|access_?key)[^=;&,\\" \\t" q "]*=[^;&,\\" \\t" q "]*"
-    url = "://[^:/@ \\t]+:[^@/ \\t]+@"
-  }
-  function mask(s,   out, m, e) {
-    out = ""
-    while (match(tolower(s), kv)) {
-      m = substr(s, RSTART, RLENGTH); e = index(m, "=")
-      out = out substr(s, 1, RSTART + e - 1) "••••"; s = substr(s, RSTART + RLENGTH)
-    }
-    s = out s; out = ""
-    while (match(s, url)) {
-      m = substr(s, RSTART, RLENGTH); e = index(substr(m, 4), ":")
-      out = out substr(s, 1, RSTART + 2 + e) "••••@"; s = substr(s, RSTART + RLENGTH)
-    }
-    return out s
-  }
-  # A check'"'"'s output (a JSON string): its last non-blank line.
+${MASK_AWK}  # A check'"'"'s output (a JSON string): its last non-blank line.
   function lastline(j,   parts, k, x) {
     sub(/^"/, "", j); sub(/"$/, "", j)
     gsub(/\\\\[rn]/, "\\n", j)
@@ -797,7 +935,7 @@ export class Dashboard extends View {
     });
 
     const tabs = h_flex().gap(2)
-      .children(TABS.map((tab) => {
+      .children(TABS.filter((tab) => tab !== "compose" || Boolean(info?.compose)).map((tab) => {
         const on = tab === this.tab;
         return div().id(`dash-tab-${tab}`).flex_none().px(8).py(2).rounded(4).text_size(11.5)
           .text_color(on ? t.foreground : t.muted)

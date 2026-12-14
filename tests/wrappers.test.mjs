@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, utimesSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, chmodSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadModule } from "./helpers.mjs";
@@ -18,10 +18,13 @@ st=$(cat "$FAKE_STATE")
 case "$1" in
   inspect)
     [ "$st" = missing ] && { echo "No such object" >&2; exit 1; }
-    if [ "$2" = -f ]; then [ "$st" = running ] && echo true || echo false
+    if [ "$2" = -f ] && [ -n "$FAKE_LABELS" ] && case "$3" in *Labels*) true ;; *) false ;; esac; then cat "$FAKE_LABELS"
+    elif [ "$2" = -f ]; then [ "$st" = running ] && echo true || echo false
     elif [ "$2" = --format ]; then cat "$FAKE_SUMMARY"
     else echo '[{"Id":"full-json"}]'; fi ;;
-  logs) echo "LOGS $*"; [ "$st" = running ] && [ -z "$FAKE_LOGS_FAIL" ] && sleep 30 ;;
+  logs) [ -n "$FAKE_CALLS" ] && echo "LOGS $*" >> "$FAKE_CALLS"
+    [ -n "$FAKE_LOG_LINES" ] && cat "$FAKE_LOG_LINES"
+    echo "LOGS $*"; [ "$st" = running ] && [ -z "$FAKE_LOGS_FAIL" ] && sleep 30 ;;
   top)
     if [ "$3" = -eo ]; then
       [ -n "$FAKE_TOP_PLAIN" ] && { echo "unsupported option" >&2; exit 1; }
@@ -31,6 +34,9 @@ case "$1" in
     else
       echo "PID CMD"
     fi ;;
+  events) [ -n "$FAKE_CALLS" ] && echo "EVENTS $*" >> "$FAKE_CALLS"; cat "$FAKE_EVENTS" ;;
+  diff) [ "$st" = missing ] && { echo "Error: No such container: $2" >&2; exit 1; }; cat "$FAKE_DIFF" ;;
+  compose) echo "COMPOSE $*" >> "$FAKE_CALLS"; cat "$FAKE_COMPOSE" ;;
 esac
 `;
 
@@ -145,7 +151,7 @@ test("logs waits for a missing container and follows it when it appears", async 
 });
 
 test("every tab has a script that starts with the heartbeat watch", () => {
-  for (const tab of ["logs", "shell", "top", "inspect"]) {
+  for (const tab of ["logs", "errors", "shell", "top", "history", "inspect", "changes", "compose"]) {
     assert.match(wrapperScript(tab), /kill -TERM 0/, tab);
   }
 });
@@ -305,4 +311,117 @@ test("the inspect template works on a container without a healthcheck", async (t
   } finally {
     execFileSync("docker", ["rm", "-f", name, sick], { stdio: "ignore" });
   }
+});
+
+const file = (s, name, text) => { const f = join(s.dir, name); writeFileSync(f, text); return f; };
+
+test("errors shows only error and warning lines, colored, and re-follows after a stop", async () => {
+  const s = setup("stopped");
+  writeFileSync(s.hb, "");
+  const touch = fresh(s.hb);
+  const lines = file(s, "lines", "GET / 200\nWARN slow query\nERROR db down\npanic: oops\nINFO fine\nTraceback (most recent call last):\n");
+  const calls = file(s, "calls", "");
+  const run = start("errors", s, "shop-api-1", { FAKE_LOG_LINES: lines, FAKE_CALLS: calls });
+  await sleep(500);
+  writeFileSync(s.stateFile, "running");
+  await sleep(800);
+  clearInterval(touch);
+  stop(run);
+  const out = plain(run.out);
+  for (const l of ["WARN slow query", "ERROR db down", "panic: oops", "Traceback"]) assert.match(out, new RegExp(l.replace(/[()]/g, "\\$&")));
+  assert.doesNotMatch(out, /GET \/ 200|INFO fine|^LOGS/m);
+  assert.match(run.out, /\x1b\[31mERROR db down/, "errors in red");
+  assert.match(run.out, /\x1b\[33mWARN slow query/, "warnings in yellow");
+  assert.match(out, /waiting for it to start/);
+  const followed = readFileSync(calls, "utf8");
+  assert.match(followed, /LOGS logs -f --tail 2000 shop-api-1/);
+  assert.match(followed, /LOGS logs -f --tail 2000 --since \S+ shop-api-1/, "follows again from when it stopped");
+});
+
+test("history lists the container's events in words, skipping health-check noise", async () => {
+  const s = setup("running");
+  writeFileSync(s.hb, "");
+  const touch = fresh(s.hb);
+  const t = 1797242917;
+  const events = file(s, "events", [
+    `${t} create|||shop/api:1.2`, `${t + 1} start|||`, `${t + 2} exec_create: /bin/sh -c true|||`, `${t + 2} exec_die|0||`,
+    `${t + 3} health_status: unhealthy|||`, `${t + 4} oom|||`, `${t + 4} die|137||`, `${t + 5} start|||`,
+    `${t + 6} kill||15|`, `${t + 6} die|143||`, `${t + 7} stop|||`, `${t + 8} destroy|||`,
+  ].join("\n") + "\n");
+  const calls = file(s, "calls", "");
+  const run = start("history", s, "shop-api-1", { FAKE_EVENTS: events, FAKE_CALLS: calls, TZ: "UTC" });
+  await sleep(600);
+  clearInterval(touch);
+  stop(run);
+  const out = plain(run.out);
+  assert.match(readFileSync(calls, "utf8"), /EVENTS events --since 24h --until \d+ --filter container=shop-api-1/);
+  assert.match(out, /created \(shop\/api:1\.2\)/);
+  assert.match(out, /health: unhealthy/);
+  assert.match(out, /out of memory/);
+  assert.match(out, /died: exit 137, killed/);
+  assert.match(out, /signal 15/);
+  assert.match(out, /died: exit 143, stopped \(SIGTERM\)/);
+  assert.match(out, /removed/);
+  assert.doesNotMatch(out, /exec_/);
+  assert.match(out, /\d\d:\d\d:\d\d +started/, "each with its time");
+  assert.ok(out.indexOf("created") < out.indexOf("removed"), "oldest first");
+});
+
+test("history says so when there are no events", async () => {
+  const s = setup("running");
+  writeFileSync(s.hb, "");
+  const touch = fresh(s.hb);
+  const run = start("history", s, "shop-api-1", { FAKE_EVENTS: file(s, "events", ""), FAKE_CALLS: file(s, "calls", "") });
+  await sleep(500);
+  clearInterval(touch);
+  stop(run);
+  assert.match(plain(run.out), /no events for it/);
+});
+
+test("changes counts what was added, changed and deleted, and lists them", async () => {
+  const s = setup("running");
+  writeFileSync(s.hb, "");
+  const touch = fresh(s.hb);
+  const run = start("changes", s, "shop-api-1", { FAKE_DIFF: file(s, "diff", "C /tmp\nA /tmp/cache.db\nA /tmp/x.log\nD /etc/motd\n") });
+  await sleep(500);
+  clearInterval(touch);
+  stop(run);
+  const out = plain(run.out);
+  assert.match(out, /2 added, 1 changed, 1 deleted/);
+  assert.match(out, /\+ \/tmp\/cache\.db/);
+  assert.match(out, /- \/etc\/motd/);
+});
+
+test("compose shows the service's config with secrets masked", async () => {
+  const s = setup("running");
+  writeFileSync(s.hb, "");
+  const touch = fresh(s.hb);
+  mkdirSync(join(s.dir, "proj"));
+  const yml = file(s, "proj/compose.yml", "services: {}\n");
+  const over = file(s, "proj/compose.override.yml", "services: {}\n");
+  const labels = file(s, "labels", `shop|${join(s.dir, "proj")}|${yml},${over}||api\n`);
+  const calls = file(s, "calls", "");
+  const config = file(s, "config", "services:\n  api:\n    environment:\n      DB_PASSWORD: hunter7\n      DATABASE_URL: postgres://app:hunter8@db/shop\n      LOG_LEVEL: info\n");
+  const run = start("compose", s, "shop-api-1", { FAKE_LABELS: labels, FAKE_CALLS: calls, FAKE_COMPOSE: config });
+  await sleep(500);
+  clearInterval(touch);
+  stop(run);
+  const out = plain(run.out);
+  assert.match(readFileSync(calls, "utf8"), new RegExp(`COMPOSE compose -p shop --project-directory \\S+proj -f \\S+compose\\.yml -f \\S+compose\\.override\\.yml --profile \\* config api`));
+  assert.match(out, /DB_PASSWORD: ••••/);
+  assert.match(out, /postgres:\/\/app:••••@db/);
+  assert.match(out, /LOG_LEVEL: info/);
+  assert.doesNotMatch(out, /hunter[78]/);
+});
+
+test("compose explains when the files aren't on this machine", async () => {
+  const s = setup("running");
+  writeFileSync(s.hb, "");
+  const touch = fresh(s.hb);
+  const labels = file(s, "labels", "shop|/nowhere|/nowhere/compose.yml||api\n");
+  const run = start("compose", s, "shop-api-1", { FAKE_LABELS: labels, FAKE_CALLS: file(s, "calls", ""), FAKE_COMPOSE: file(s, "c", "") });
+  await sleep(500);
+  clearInterval(touch);
+  stop(run);
+  assert.match(plain(run.out), /\/nowhere\/compose\.yml isn't on this machine/);
 });

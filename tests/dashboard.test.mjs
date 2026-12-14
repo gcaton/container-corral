@@ -577,3 +577,18 @@ test("no project, no siblings (and no ps)", async () => {
   assert.ok(!state.execs.some((e) => e[0] === "docker" && e[1] === "ps"));
   assert.ok(![...t.render().els.keys()].some((k) => k.startsWith("dash-sib-")));
 });
+
+test("eight tabs; Compose only for a compose container", async () => {
+  const t = await makeDashboard({ dashboard: "tabs-1", tab: "logs" });
+  fakeDocker();
+  t.view.refreshInspect(t.cx);
+  await t.settle();
+  let els = t.render().els;
+  for (const tab of ["logs", "errors", "shell", "top", "history", "inspect", "changes"]) assert.ok(els.has(`dash-tab-${tab}`), tab);
+  assert.ok(!els.has("dash-tab-compose"), "not without compose labels");
+  fakeDocker({ info: inspectJson({ labels: { ...SHOP, "com.docker.compose.project.working_dir": "/w/shop", "com.docker.compose.project.config_files": "/w/shop/compose.yml" } }) });
+  t.view.refreshInspect(t.cx);
+  await t.settle();
+  els = t.render().els;
+  assert.ok(els.has("dash-tab-compose"));
+});
