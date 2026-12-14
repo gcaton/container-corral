@@ -24,7 +24,7 @@ case "$1" in
     else echo '[{"Id":"full-json"}]'; fi ;;
   logs) [ -n "$FAKE_CALLS" ] && echo "LOGS $*" >> "$FAKE_CALLS"
     [ -n "$FAKE_LOG_LINES" ] && cat "$FAKE_LOG_LINES"
-    echo "LOGS $*"; [ "$st" = running ] && [ -z "$FAKE_LOGS_FAIL" ] && sleep 30 ;;
+    echo "LOGS $*"; [ "$st" = running ] && [ -z "$FAKE_LOGS_FAIL" ] && exec sleep 30 ;;
   top)
     [ "$st" = running ] || { echo "Error response from daemon: container 0123abcd is not running" >&2; exit 1; }
     if [ "$3" = -eo ]; then
@@ -203,7 +203,7 @@ test("processes: compact columns, memory in MB, commands cut to the width", asyn
   const s = setup("running");
   writeFileSync(s.hb, "");
   const touch = fresh(s.hb);
-  const run = start("top", s, "shop-api-1", { COLUMNS: "60" });
+  const run = start("top", s, "shop-api-1", { CORRAL_COLS: "60" });
   await sleep(600);
   clearInterval(touch);
   stop(run);
@@ -221,7 +221,7 @@ test("processes: falls back to plain docker top when ps options aren't supported
   const s = setup("running");
   writeFileSync(s.hb, "");
   const touch = fresh(s.hb);
-  const run = start("top", s, "shop-api-1", { COLUMNS: "60", FAKE_TOP_PLAIN: "1" });
+  const run = start("top", s, "shop-api-1", { CORRAL_COLS: "60", FAKE_TOP_PLAIN: "1" });
   await sleep(600);
   clearInterval(touch);
   stop(run);
@@ -232,7 +232,7 @@ test("processes: a stopped container says so instead of docker's error, and show
   const s = setup("stopped");
   writeFileSync(s.hb, "");
   const touch = fresh(s.hb);
-  const run = start("top", s, "shop-api-1", { COLUMNS: "60", CORRAL_TOP_S: "0.2" });
+  const run = start("top", s, "shop-api-1", { CORRAL_COLS: "60", CORRAL_TOP_S: "0.2" });
   await sleep(500);
   const stopped = run.out;
   writeFileSync(s.stateFile, "running");
@@ -248,7 +248,7 @@ test("processes redraws in place instead of clearing the screen", async () => {
   const s = setup("running");
   writeFileSync(s.hb, "");
   const touch = fresh(s.hb);
-  const run = start("top", s, "shop-api-1", { COLUMNS: "60", CORRAL_TOP_S: "0.2" });
+  const run = start("top", s, "shop-api-1", { CORRAL_COLS: "60", CORRAL_TOP_S: "0.2" });
   await sleep(700);
   clearInterval(touch);
   stop(run);
@@ -488,7 +488,7 @@ test("logs wrap long lines at the terminal's width, continuations indented behin
   const long = "127.0.0.1 - - [14/Dec/2026:20:16:21 +0000] \"GET / HTTP/2.0\" 200 17275 \"-\" \"curl/8.23.0\" \"-\"";
   writeFileSync(lines, `${long}\n\x1b[32mgreen é ${"x".repeat(50)}\x1b[0m\nshort\n`);
   const touch = fresh(s.hb);
-  const run = start("logs", s, "shop-api-1", { COLUMNS: "40", FAKE_LOG_LINES: lines, FAKE_LOGS_FAIL: "1" });
+  const run = start("logs", s, "shop-api-1", { CORRAL_COLS: "40", FAKE_LOG_LINES: lines, FAKE_LOGS_FAIL: "1" });
   await sleep(600);
   clearInterval(touch);
   stop(run);
@@ -501,4 +501,27 @@ test("logs wrap long lines at the terminal's width, continuations indented behin
   assert.equal(out.slice(first, first + 3).map((l, i) => (i ? l.slice(2) : l)).join(""), long, "nothing lost");
   assert.ok(out.some((l) => l === "short"), "a short line stays as it is");
   assert.match(run.out, /\x1b\[32mgreen é x+\n\x1b\[2m↳/, "colour codes and é intact");
+});
+
+test("logs print the tail again when the terminal's width changes", async () => {
+  const s = setup("running");
+  writeFileSync(s.hb, "");
+  const cols = join(s.dir, "hb.cols"); // beside the heartbeat; no tty here to overwrite it
+  writeFileSync(cols, "100\n");
+  const lines = join(s.dir, "lines");
+  writeFileSync(lines, `${"y".repeat(70)}\n`);
+  const touch = fresh(s.hb);
+  const run = start("logs", s, "shop-api-1", { FAKE_LOG_LINES: lines });
+  await sleep(500);
+  const before = run.out;
+  writeFileSync(cols, "50\n");
+  await sleep(1800);
+  clearInterval(touch);
+  stop(run);
+  const visible = (l) => l.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+  assert.ok(before.split("\n").map(visible).includes("y".repeat(70)), "fits at 100");
+  const after = run.out.slice(before.length);
+  assert.match(after, /\x1b\[2J/, "clears the screen");
+  assert.match(after, /LOGS logs -f --tail 300 shop-api-1/, "the whole tail again, not --since");
+  assert.ok(after.split("\n").map(visible).includes("y".repeat(49)), "wrapped at 50");
 });

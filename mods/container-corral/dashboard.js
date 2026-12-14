@@ -85,16 +85,53 @@ trap : INT
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = true ]; }
 dim() { printf '\\033[2m%s\\033[0m\\n' "$1"; }
 # Wraps its input at the terminal's width (WRAP_AWK). The width goes to a file
-# beside the heartbeat, now and then every second while it runs; COLUMNS, when
-# set, fixes it instead.
+# beside the heartbeat, now and then every second while it runs; CORRAL_COLS
+# (for the tests) fixes it instead. Not COLUMNS: bash sets that itself, to a
+# width that may be stale. When the width changes (Herdr sizes a new terminal
+# to its window a moment after it starts; ⤢), it ends the docker logs whose
+# pid is in $pf and leaves $rf, so follow prints the tail again at the new
+# width: what was already printed can't be wrapped again.
+wf="\${hb%.alive}.cols"; pf="\${hb%.alive}.pid"; rf="\${hb%.alive}.resized"
+cols_now() { s=$({ stty size </dev/tty; } 2>/dev/null) && printf '%s\\n' "\${s#* }" > "$wf"; }
 wrap() {
-  wf="\${hb%.alive}.cols"
-  cols_now() { s=$({ stty size </dev/tty; } 2>/dev/null) && printf '%s\\n' "\${s#* }" > "$wf"; }
   cols_now
-  ( while sleep 1; do cols_now; done ) &
+  ( last=$(cat "$wf" 2>/dev/null)
+    while sleep 1; do
+      cols_now
+      cur=$(cat "$wf" 2>/dev/null)
+      if [ -n "$cur" ] && [ "$cur" != "$last" ]; then
+        last=$cur; : > "$rf"; kill "$(cat "$pf" 2>/dev/null)" 2>/dev/null
+      fi
+    done ) &
   wp=$!
-  LC_ALL=C awk -v cols="\${COLUMNS:-0}" -v wf="$wf" '${WRAP_AWK}'
+  LC_ALL=C awk -v cols="\${CORRAL_COLS:-0}" -v wf="$wf" '${WRAP_AWK}'
   kill "$wp" 2>/dev/null
+}
+# Follows the logs (last $1 lines, through awk program $2 when given, then
+# wrap) by container name: when it stops, is removed or recreated, waits for
+# one with this name to run, then follows from then on. After a width change
+# it clears the screen and starts over, $3 (a dim heading) first.
+follow() {
+  since=
+  [ -n "$3" ] && dim "$3"
+  while :; do
+    if docker inspect "$name" >/dev/null 2>&1; then
+      rm -f "$rf"
+      sh -c 'echo $$ > "$0"; exec "$@"' "$pf" docker logs -f --tail "$1" \${since:+--since "$since"} "$name" 2>&1 |
+        if [ -n "$2" ]; then awk "$2"; else cat; fi | wrap
+      if [ -f "$rf" ]; then
+        rm -f "$rf"; since=
+        printf '\\033[0m\\033[H\\033[2J\\033[3J'
+        [ -n "$3" ] && dim "$3"
+        continue
+      fi
+      since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    fi
+    # Following ended: stopped, gone, ctrl-c, or docker couldn't read the logs.
+    running || dim "— container stopped, waiting for it to start —"
+    sleep "$tick"
+    until running; do sleep "$tick"; done
+  done
 }
 `;
 
@@ -124,17 +161,7 @@ const MASK_AWK = `  BEGIN {
 const BODY = {
   // Follows the logs; when the container stops (or is removed, or is being
   // recreated) waits for one with this name to run, then follows from then on.
-  logs: `since=
-while :; do
-  if docker inspect "$name" >/dev/null 2>&1; then
-    docker logs -f --tail 300 \${since:+--since "$since"} "$name" 2>&1 | wrap
-    since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  fi
-  # Following ended: stopped, gone, ctrl-c, or docker couldn't read the logs.
-  running || dim "— container stopped, waiting for it to start —"
-  sleep "$tick"
-  until running; do sleep "$tick"; done
-done
+  logs: `follow 300
 `,
   errors: `# The logs, only lines that look like trouble: errors in red, warnings in
 # yellow. Follows like the Logs tab, through stops and recreates.
@@ -143,17 +170,7 @@ pick='
   l ~ /error|fail|fatal|panic|exception|traceback|critical/ { printf "\\033[31m%s\\033[0m\\n", $0; fflush(); next }
   l ~ /warn/ { printf "\\033[33m%s\\033[0m\\n", $0; fflush() }
 '
-dim "— lines with error, fail, fatal, panic, exception, traceback, critical or warn: from the last 2000 lines, then live —"
-since=
-while :; do
-  if docker inspect "$name" >/dev/null 2>&1; then
-    docker logs -f --tail 2000 \${since:+--since "$since"} "$name" 2>&1 | awk "$pick" | wrap
-    since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  fi
-  running || dim "— container stopped, waiting for it to start —"
-  sleep "$tick"
-  until running; do sleep "$tick"; done
-done
+follow 2000 "$pick" "— lines with error, fail, fatal, panic, exception, traceback, critical or warn: from the last 2000 lines, then live —"
 `,
   changes: `# What the container changed since it started from its image (docker diff):
 # counts, then the list (the first 200 here, all of them in the pager).
@@ -233,7 +250,8 @@ done
   // a note instead of docker's error while the container is stopped.
   top: `printf '\\033[?25l'
 while :; do
-  cols=\${COLUMNS:-$(tput cols 2>/dev/null || echo 100)}
+  cols=\${CORRAL_COLS:-$({ stty size </dev/tty; } 2>/dev/null | cut -d' ' -f2)}
+  cols=\${cols:-$(tput cols 2>/dev/null || echo 100)}
   if out=$(docker top "$name" -eo pid,user,%cpu,rss,etime,args --sort=-%cpu 2>/dev/null); then
     printf '\\033[H'
     printf '%s\\n' "$out" | awk -v w="$cols" -v now="$(date +%T)" '
