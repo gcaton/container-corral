@@ -11,10 +11,10 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { appHome, exec, hc, notify, openOverlay, closeOverlay, theme, checking, props, run } from "herdr";
-import { STATE_COLOR, errText, portUrl, remoteHost, filesHere, composeBuilds, rebuildTab, rebuildTip } from "./common.js";
+import { STATE_COLOR, tint, errText, portUrl, remoteHost, filesHere, composeBuilds, rebuildTab, rebuildTip } from "./common.js";
 
 export const TABS = ["logs", "errors", "shell", "top", "inspect", "changes", "compose"];
-export const HEADER_PX = 150;
+export const HEADER_PX = 172;
 export const TAB_LABEL = {
   logs: "Logs", errors: "Errors", shell: "Shell", top: "Processes",
   inspect: "Inspect", changes: "Changes", compose: "Compose",
@@ -831,24 +831,31 @@ export class Dashboard extends View {
   // must not stop anything: closing is the ✕ button's job, or the heartbeat's.
   async close(_cx) {}
 
-  // A control: its press doesn't drag the window.
+  // A control: its press doesn't drag the window. With a color, it's tinted
+  // in that color (stronger on hover); without, a quiet muted one.
   control(t, id, label, tip, onClick, color) {
-    return div().id(id).flex_none().px(6).py(1).rounded(4).text_size(11.5).text_color(color ?? t.muted)
-      .cursor_pointer().hover((s) => s.bg(t.hover).text_color(color ?? t.foreground))
+    return div().id(id).flex_none().px(8).py(2).rounded(5).text_size(11.5)
+      .text_color(color ?? t.muted)
+      .when(Boolean(color), (el) => el.bg(tint(color, 0.12)).border_1().border_color(tint(color, 0.3)))
+      .cursor_pointer().hover((s) => (color ? s.bg(tint(color, 0.24)) : s.bg(t.hover).text_color(t.foreground)))
       .tooltip(tip)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); })
       .child(label);
   }
 
+  // A chart card: its title and value in the chart's color over bars that
+  // sit on a faint track of the same color.
   chart(t, title, bars, value, color, scale) {
-    return v_flex().flex_1().min_w(0).gap(3)
-      .child(h_flex().gap(6).text_size(11)
-        .child(div().flex_none().text_color(t.dim).child(title))
-        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(value))
-        .when(Boolean(scale), (el) => el.child(div().flex_none().text_color(t.dim).child(scale))))
-      .child(h_flex().h(28).gap(1).items_end().overflow_hidden()
-        .children(bars.map((b) => div().flex_none().w(3).h(Math.max(1, Math.round(b * 28))).rounded(1).bg(t[color]))));
+    const c = t[color];
+    return v_flex().flex_1().min_w(0).gap(4).px(8).py(6).rounded(6)
+      .bg(tint(c, 0.06)).border_1().border_color(tint(c, 0.16))
+      .child(h_flex().gap(6).items_center()
+        .child(div().flex_none().text_size(10).font_semibold().text_color(c).child(title))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(value))
+        .when(Boolean(scale), (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(scale))))
+      .child(h_flex().h(28).gap(1).items_end().overflow_hidden().rounded(2).bg(tint(c, 0.07))
+        .children(bars.map((b) => div().flex_none().w(3).h(Math.max(1, Math.round(b * 28))).rounded(1).bg(c))));
   }
 
   render(_cx) {
@@ -864,22 +871,28 @@ export class Dashboard extends View {
       .when(Boolean(busy), (el) => el.child(div().text_size(11).text_color(t.working).child(`${busy}…`)))
       .when(!busy && Boolean(info) && !running, (el) => el.child(this.control(t, "dash-start", "▶ start", "docker start", (cx) => this.act("start", cx), t.done)))
       .when(!busy && running, (el) => el
-        .child(this.control(t, "dash-restart", "↻ restart", "docker restart", (cx) => this.act("restart", cx))))
+        .child(this.control(t, "dash-restart", "↻ restart", "docker restart", (cx) => this.act("restart", cx), t.working)))
       .when(!busy && this.build !== null && Boolean(info?.service), (el) => el
-        .child(this.control(t, "dash-rebuild", this.build ? "⚒ rebuild" : "⤓ pull & recreate", rebuildTip(this.build, info.service), () => this.rebuild())))
+        .child(this.control(t, "dash-rebuild", this.build ? "⚒ rebuild" : "⤓ pull & recreate", rebuildTip(this.build, info.service), () => this.rebuild(), t.accent)))
       .when(!busy && running, (el) => el
-        .child(this.control(t, "dash-stop", "■ stop", "docker stop", (cx) => this.act("stop", cx))))
+        .child(this.control(t, "dash-stop", "■ stop", "docker stop", (cx) => this.act("stop", cx), t.blocked)))
       .child(this.control(t, "dash-size", "⤢", `Window size: ${SIZES[(size + 1) % SIZES.length].label} next`, (cx) => this.nextSize(cx)))
       .child(this.control(t, "dash-close", "✕", "Close (ends its logs and shell)", (cx) => {
         cx.spawn(async () => { await closeDashboard(this.name, this.overlay); });
       }));
 
+    // The status as a pill in the state's color: dot and text together.
+    const stateColor = this.missing ? t.blocked : t[info ? infoColor(info) : "unknown"];
+    const pill = h_flex().id("dash-status").flex_none().gap(5).items_center().px(8).py(2).rounded_full()
+      .bg(tint(stateColor, 0.14)).border_1().border_color(tint(stateColor, 0.35))
+      .child(div().flex_none().size(7).rounded_full().bg(stateColor))
+      .child(div().text_size(11).font_semibold().text_color(stateColor)
+        .child(this.missing ? "not found, waiting" : info ? statusText(info) : "…"));
+
     const title = h_flex().gap(8).items_center()
-      .child(div().flex_none().size(8).rounded(4).bg(t[info ? infoColor(info) : "unknown"]))
-      .child(div().flex_none().font_semibold().text_size(13).child(label))
+      .child(div().flex_none().font_bold().text_size(14).child(label))
       .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(sub))
-      .child(div().flex_none().text_size(11).text_color(this.missing ? t.blocked : t.muted)
-        .child(this.missing ? "not found, waiting" : info ? statusText(info) : "…"))
+      .child(pill)
       .child(actions);
 
     const rates = ioRates(this.samples);
@@ -896,9 +909,10 @@ export class Dashboard extends View {
     const problem = problemLine(info);
     const facts = h_flex().gap(10).text_size(11).text_color(t.dim)
       .when(Boolean(problem), (el) => el.child(div().id("dash-problem").flex_shrink(1).min_w(0).max_w(520).truncate()
+        .px(6).py(1).rounded(4).border_l(2).border_color(t[problem.level]).bg(tint(t[problem.level], 0.12))
         .text_color(t[problem.level]).tooltip(problem.tip).child(problem.text)))
       .children((info?.ports ?? []).map((p) => {
-        const el = div().id(`dash-port-${p.label}`).flex_none().text_color(t.muted).child(p.label);
+        const el = div().id(`dash-port-${p.label}`).flex_none().text_color(t.accent).child(p.label);
         const url = p.tcp ? portUrl(p, this.host) : null;
         if (!url) return el;
         return el.cursor_pointer().hover((x) => x.text_color(t.foreground).underline()).tooltip(`Open ${url}`)
@@ -914,20 +928,22 @@ export class Dashboard extends View {
     const tabs = h_flex().gap(2)
       .children(TABS.filter((tab) => tab !== "compose" || Boolean(info?.compose)).map((tab) => {
         const on = tab === this.tab;
-        return div().id(`dash-tab-${tab}`).flex_none().px(8).py(2).rounded(4).text_size(11.5)
-          .text_color(on ? t.foreground : t.muted)
-          .when(on, (el) => el.bg(t.hover))
-          .cursor_pointer().hover((x) => x.bg(t.hover).text_color(t.foreground))
+        return div().id(`dash-tab-${tab}`).flex_none().px(10).pt(3).pb(4).rounded_t(4).text_size(11.5)
+          .border_b(2).border_color(on ? t.accent : tint(t.accent, 0))
+          .text_color(on ? t.accent : t.muted)
+          .when(on, (el) => el.font_semibold().bg(tint(t.accent, 0.1)))
+          .cursor_pointer().hover((x) => x.bg(on ? tint(t.accent, 0.16) : t.hover).text_color(on ? t.accent : t.foreground))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_click((_e, cx) => { cx.stop_propagation(); this.switchTab(tab, cx); })
           .child(TAB_LABEL[tab]);
       }));
 
-    return v_flex().size_full().px(12).pt(10).pb(6).gap(8).bg(t.chrome).text_color(t.foreground)
-      .border_b(1).border_color(t.border)
+    // A thin band across the top in the state's color.
+    return v_flex().size_full().px(12).pt(10).pb(0).gap(8).bg(t.chrome).text_color(t.foreground)
+      .border_t(2).border_color(stateColor)
       .child(title)
       .child(charts)
       .child(facts)
-      .child(tabs);
+      .child(tabs.border_b(1).border_color(t.border));
   }
 }

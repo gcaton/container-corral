@@ -38,6 +38,15 @@ export function remoteHost(endpoint) {
   return m[1];
 }
 
+// A theme color made translucent: `#rrggbb` (or `#rgb`) plus an alpha, so a
+// tint follows the theme. Anything else (a color that already has alpha) as is.
+export function tint(color, alpha) {
+  let c = String(color);
+  if (/^#[0-9a-f]{3}$/i.test(c)) c = "#" + [...c.slice(1)].map((x) => x + x).join("");
+  if (!/^#[0-9a-f]{6}$/i.test(c)) return c;
+  return c + Math.round(Math.max(0, Math.min(1, alpha)) * 255).toString(16).padStart(2, "0");
+}
+
 // Dot color: health overrides plain "running" when a healthcheck exists.
 export function dotColor(c) {
   if (c.state === "running" && c.health === "unhealthy") return "blocked";

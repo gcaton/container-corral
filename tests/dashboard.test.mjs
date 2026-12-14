@@ -630,3 +630,22 @@ test("switching to or from Shell swaps the window's terminal", async () => {
   assert.ok(state.hcs.some((a) => a[0] === "run" && a.includes(termName("flip-api-2", "view"))));
   assert.deepEqual(wroteTab("flip-api-2"), ["errors"]);
 });
+
+test("tint makes a theme color translucent, and leaves what it can't read alone", async () => {
+  const { tint } = await loadModule("common.js");
+  assert.equal(tint("#98c379", 0.14), "#98c37924");
+  assert.equal(tint("#abc", 1), "#aabbccff");
+  assert.equal(tint("#98c379", 0), "#98c37900");
+  assert.equal(tint("#98c37980", 0.5), "#98c37980", "already has alpha");
+  assert.equal(tint("done", 0.5), "done");
+});
+
+test("the header's status pill says the state", async () => {
+  const t = await makeDashboard({ dashboard: "pill-api-1", tab: "logs" });
+  fakeDocker({ info: inspectJson({ status: "exited", exitCode: 0, finishedAt: ago(5) }) });
+  t.view.refreshInspect(t.cx);
+  await t.settle();
+  const r = t.render();
+  assert.ok(r.els.has("dash-status"));
+  assert.ok(r.texts.some((x) => /^Exited \(0\)/.test(x)));
+});
