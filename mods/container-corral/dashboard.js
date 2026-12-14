@@ -1,7 +1,6 @@
 // The container dashboard: a floating window per container, with a live header
 // (this mod, given `dashboard` in its props) over a real terminal that shows
-// the chosen tab: logs, errors, shell, processes, history, inspect, changes or
-// compose.
+// the chosen tab: logs, errors, shell, processes, inspect, changes or compose.
 //
 // Each tab runs in a terminal of its own, started without a Herdr tab and
 // found again by name, so nothing about them lives in the header (Herdr
@@ -14,10 +13,10 @@ import { v_flex, h_flex } from "gpui-base";
 import { appHome, exec, hc, notify, openOverlay, closeOverlay, theme, checking, props, run } from "herdr";
 import { STATE_COLOR, errText, portUrl, remoteHost, filesHere, composeBuilds, rebuildTab, rebuildTip } from "./common.js";
 
-export const TABS = ["logs", "errors", "shell", "top", "history", "inspect", "changes", "compose"];
+export const TABS = ["logs", "errors", "shell", "top", "inspect", "changes", "compose"];
 export const HEADER_PX = 150;
 export const TAB_LABEL = {
-  logs: "Logs", errors: "Errors", shell: "Shell", top: "Processes", history: "History",
+  logs: "Logs", errors: "Errors", shell: "Shell", top: "Processes",
   inspect: "Inspect", changes: "Changes", compose: "Compose",
 };
 
@@ -118,55 +117,6 @@ while :; do
   running || dim "— container stopped, waiting for it to start —"
   sleep "$tick"
   until running; do sleep "$tick"; done
-done
-`,
-  history: `# This container's events over the last day, oldest first, in words. Health
-# checks add exec_* events (three per check); those and other noise are left out.
-words='
-  function meaning(c) {
-    if (c == 0) return "finished normally"
-    if (c == 137) return "killed (SIGKILL, or out of memory)"
-    if (c == 143) return "stopped (SIGTERM)"
-    if (c == 139) return "crashed (segfault)"
-    if (c == 130) return "interrupted (Ctrl-C)"
-    if (c == 127) return "command not found"
-    if (c == 126) return "command can not be run"
-    if (c == 125) return "docker could not run it"
-    if (c > 128 && c < 160) return "ended by signal " (c - 128)
-    return "error"
-  }
-  {
-    t = $1; rest = substr($0, length($1) + 2)
-    split(rest, f, "|"); a = f[1]; code = f[2]; sig = f[3]; img = f[4]
-    red = "\\033[31m"; yel = "\\033[33m"; grn = "\\033[32m"; dm = "\\033[2m"; off = "\\033[0m"
-    if (a ~ /^(exec_|attach|detach|resize|top|export|commit|copy|archive|extract)/) next
-    if (a == "create") s = "created" (img != "" ? " (" img ")" : "")
-    else if (a == "start") s = grn "started" off
-    else if (a == "restart") s = yel "restarted" off
-    else if (a == "die") s = ((code == 0 || code == 143) ? dm : red) "died: exit " code ", " meaning(code + 0) off
-    else if (a == "oom") s = red "out of memory (OOM)" off
-    else if (a == "kill") s = dm "sent signal " sig off
-    else if (a == "stop") s = dm "stopped" off
-    else if (a == "destroy") s = dm "removed" off
-    else if (a ~ /^health_status: /) { h = substr(a, 16); s = (h == "healthy" ? grn : h == "unhealthy" ? red : yel) "health: " h off }
-    else if (a == "pause") s = yel "paused" off
-    else if (a == "unpause") s = "unpaused"
-    else s = a
-    print t, s; n++
-  }
-  END { if (!n) print 0, "\\033[2mno events for it in the last 24 h\\033[0m" }
-'
-stamp() { date -d "@$1" '+%a %H:%M:%S' 2>/dev/null || date -r "$1" '+%a %H:%M:%S'; }
-while :; do
-  printf '\\033[H\\033[2J'
-  dim "— its events over the last 24 h, oldest first (docker keeps only its most recent events). Enter: refresh —"
-  echo
-  docker events --since 24h --until "$(date +%s)" --filter "container=$name" \\
-    --format '{{.Time}} {{.Action}}|{{index .Actor.Attributes "exitCode"}}|{{index .Actor.Attributes "signal"}}|{{index .Actor.Attributes "image"}}' |
-    awk "$words" | while read -r t s; do
-      if [ "$t" = 0 ]; then printf '%s\\n' "$s"; else printf '%s  %s\\n' "$(stamp "$t")" "$s"; fi
-    done
-  read _
 done
 `,
   changes: `# What the container changed since it started from its image (docker diff):

@@ -34,7 +34,6 @@ case "$1" in
     else
       echo "PID CMD"
     fi ;;
-  events) [ -n "$FAKE_CALLS" ] && echo "EVENTS $*" >> "$FAKE_CALLS"; cat "$FAKE_EVENTS" ;;
   diff) [ "$st" = missing ] && { echo "Error: No such container: $2" >&2; exit 1; }; cat "$FAKE_DIFF" ;;
   compose) echo "COMPOSE $*" >> "$FAKE_CALLS"; cat "$FAKE_COMPOSE" ;;
 esac
@@ -151,7 +150,7 @@ test("logs waits for a missing container and follows it when it appears", async 
 });
 
 test("every tab has a script that starts with the heartbeat watch", () => {
-  for (const tab of ["logs", "errors", "shell", "top", "history", "inspect", "changes", "compose"]) {
+  for (const tab of ["logs", "errors", "shell", "top", "inspect", "changes", "compose"]) {
     assert.match(wrapperScript(tab), /kill -TERM 0/, tab);
   }
 });
@@ -341,46 +340,6 @@ test("errors shows only error and warning lines, colored, and re-follows after a
   assert.match(followed, /LOGS logs -f --tail 2000 --since \S+ shop-api-1/, "follows again from when it stopped");
 });
 
-test("history lists the container's events in words, skipping health-check noise", async () => {
-  const s = setup("running");
-  writeFileSync(s.hb, "");
-  const touch = fresh(s.hb);
-  const t = 1797242917;
-  const events = file(s, "events", [
-    `${t} create|||shop/api:1.2`, `${t + 1} start|||`, `${t + 2} exec_create: /bin/sh -c true|||`, `${t + 2} exec_die|0||`,
-    `${t + 3} health_status: unhealthy|||`, `${t + 4} oom|||`, `${t + 4} die|137||`, `${t + 5} start|||`,
-    `${t + 6} kill||15|`, `${t + 6} die|143||`, `${t + 7} stop|||`, `${t + 8} destroy|||`,
-  ].join("\n") + "\n");
-  const calls = file(s, "calls", "");
-  const run = start("history", s, "shop-api-1", { FAKE_EVENTS: events, FAKE_CALLS: calls, TZ: "UTC" });
-  await sleep(600);
-  clearInterval(touch);
-  stop(run);
-  const out = plain(run.out);
-  assert.match(readFileSync(calls, "utf8"), /EVENTS events --since 24h --until \d+ --filter container=shop-api-1/);
-  assert.match(out, /created \(shop\/api:1\.2\)/);
-  assert.match(out, /health: unhealthy/);
-  assert.match(out, /out of memory/);
-  assert.match(out, /died: exit 137, killed/);
-  assert.match(out, /signal 15/);
-  assert.match(out, /died: exit 143, stopped \(SIGTERM\)/);
-  assert.match(out, /removed/);
-  assert.doesNotMatch(out, /exec_/);
-  assert.match(out, /\d\d:\d\d:\d\d +started/, "each with its time");
-  assert.ok(out.indexOf("created") < out.indexOf("removed"), "oldest first");
-});
-
-test("history says so when there are no events", async () => {
-  const s = setup("running");
-  writeFileSync(s.hb, "");
-  const touch = fresh(s.hb);
-  const run = start("history", s, "shop-api-1", { FAKE_EVENTS: file(s, "events", ""), FAKE_CALLS: file(s, "calls", "") });
-  await sleep(500);
-  clearInterval(touch);
-  stop(run);
-  assert.match(plain(run.out), /no events for it/);
-});
-
 test("changes counts what was added, changed and deleted, and lists them", async () => {
   const s = setup("running");
   writeFileSync(s.hb, "");
@@ -465,12 +424,12 @@ test("the view terminal switches tabs when its tab file changes, ending what ran
   writeFileSync(s.hb, "");
   const touch = fresh(s.hb);
   const calls = file(s, "calls", "");
-  const run = startView(s, "logs", { FAKE_CALLS: calls, FAKE_EVENTS: file(s, "events", "") });
+  const run = startView(s, "logs", { FAKE_CALLS: calls, FAKE_DIFF: file(s, "diff", "C /tmp\nA /tmp/a\nA /tmp/b\nD /etc/motd\n") });
   await sleep(500);
   assert.match(run.out, /LOGS logs -f --tail 300 shop-api-1/, "starts on its file's tab");
-  writeFileSync(run.tf, "history");
+  writeFileSync(run.tf, "changes");
   await sleep(700);
-  assert.match(plain(run.out), /no events for it/, "switched to History");
+  assert.match(plain(run.out), /2 added, 1 changed, 1 deleted/, "switched to Changes");
   assert.match(run.out, /\x1b\[3J/, "with a clean screen");
   writeFileSync(run.tf, "top");
   await sleep(700);

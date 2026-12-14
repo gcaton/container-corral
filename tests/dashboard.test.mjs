@@ -555,7 +555,7 @@ test("eight tabs; Compose only for a compose container", async () => {
   t.view.refreshInspect(t.cx);
   await t.settle();
   let els = t.render().els;
-  for (const tab of ["logs", "errors", "shell", "top", "history", "inspect", "changes"]) assert.ok(els.has(`dash-tab-${tab}`), tab);
+  for (const tab of ["logs", "errors", "shell", "top", "inspect", "changes"]) assert.ok(els.has(`dash-tab-${tab}`), tab);
   assert.ok(!els.has("dash-tab-compose"), "not without compose labels");
   fakeDocker({ info: inspectJson({ labels: { ...SHOP, "com.docker.compose.project.working_dir": "/w/shop", "com.docker.compose.project.config_files": "/w/shop/compose.yml" } }) });
   t.view.refreshInspect(t.cx);
@@ -605,9 +605,9 @@ test("switching between view tabs rewrites the tab file and doesn't reopen the w
   assert.equal(state.overlays.length, 0, "no window rebuilt");
   assert.deepEqual(wroteTab("flip-api-1"), ["top"]);
   assert.equal(t.view.tab, "top");
-  t.click("dash-tab-history");
+  t.click("dash-tab-changes");
   await t.settle();
-  assert.deepEqual(wroteTab("flip-api-1"), ["top", "history"]);
+  assert.deepEqual(wroteTab("flip-api-1"), ["top", "changes"]);
   assert.equal(state.overlays.length, 0);
 });
 
