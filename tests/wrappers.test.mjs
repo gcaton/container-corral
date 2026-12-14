@@ -274,3 +274,25 @@ test("inspect: j then Enter shows the full JSON in the pager", async () => {
   stop(run);
   assert.match(run.out, /full-json/);
 });
+
+// The summary's Go template, run by real docker on a container with no
+// healthcheck (no .State.Health): docker treats a missing key as an error.
+test("the inspect template works on a container without a healthcheck", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const { wrapperScript } = await loadModule("dashboard.js");
+  const tpl = wrapperScript("inspect").match(/tpl='([\s\S]*?)'\n/)[1];
+  const name = `corral-test-${process.pid}`;
+  try {
+    execFileSync("docker", ["run", "-d", "--rm", "--name", name, "alpine", "sleep", "60"], { stdio: "ignore" });
+  } catch {
+    t.skip("no docker here");
+    return;
+  }
+  try {
+    const out = execFileSync("docker", ["inspect", "--format", tpl, name], { encoding: "utf8" });
+    assert.match(out, /state {6}running/);
+    assert.match(out, /no healthcheck/);
+  } finally {
+    execFileSync("docker", ["rm", "-f", name], { stdio: "ignore" });
+  }
+});

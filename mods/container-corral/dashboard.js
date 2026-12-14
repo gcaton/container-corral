@@ -117,7 +117,7 @@ done
 # folded into a count.
 tpl='{{.Name}}  {{printf "%.12s" .Id}}
   image      {{.Config.Image}}
-  state      {{.State.Status}}{{with .State.Health}} ({{.Status}}){{end}}, started {{.State.StartedAt}}
+  state      {{.State.Status}}{{with index .State "Health"}} ({{.Status}}){{end}}, started {{.State.StartedAt}}
   created    {{.Created}}
   restarts   {{.RestartCount}} (policy: {{.HostConfig.RestartPolicy.Name}})
   command    {{join .Config.Entrypoint " "}} {{join .Config.Cmd " "}}
@@ -139,7 +139,7 @@ LABELS
 {{range $k, $v := .Config.Labels}}  {{$k}}={{$v}}
 {{end}}
 HEALTH
-{{with .State.Health}}  {{.Status}}, failing streak {{.FailingStreak}}, last checks:{{range .Log}} {{.ExitCode}}{{end}}
+{{with index .State "Health"}}  {{.Status}}, failing streak {{.FailingStreak}}, last checks:{{range .Log}} {{.ExitCode}}{{end}}
 {{else}}  no healthcheck
 {{end}}
 '
