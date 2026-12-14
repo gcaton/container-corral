@@ -105,9 +105,10 @@ const STATS = (cpu = "12.34%", mem = "210MiB / 512MiB") =>
   JSON.stringify({ CPUPerc: cpu, MemUsage: mem, NetIO: "1.2MB / 80kB", BlockIO: "0B / 4.1MB", PIDs: "7" });
 
 // Docker answers: inspect with `info` (or fails when null), stats with `stats`.
-function fakeDocker({ info = inspectJson(), stats = STATS() } = {}) {
+function fakeDocker({ info = inspectJson(), stats = STATS(), ps = "" } = {}) {
   state.exec = (cmd, args) => {
     if (cmd !== "docker") return { code: 0, stdout: "", stderr: "" };
+    if (args[0] === "ps") return { code: 0, stdout: ps, stderr: "" };
     if (args[0] === "inspect") return info === null ? { code: 1, stdout: "[]", stderr: "Error: No such object: shop-api-1" } : { code: 0, stdout: info, stderr: "" };
     if (args[0] === "stats") return info === null ? { code: 1, stdout: "", stderr: "No such container" } : { code: 0, stdout: stats, stderr: "" };
     return { code: 0, stdout: "", stderr: "" };
@@ -539,4 +540,40 @@ test("the header shows rates and a network chart", async () => {
   assert.match(all, /↓ 10 kB\/s ↑ 200 B\/s/);
   assert.match(all, /disk r 0 B\/s w 1.0 kB\/s/);
   assert.doesNotMatch(all, /net 1.2MB/, "totals are gone");
+});
+
+const SHOP = { "com.docker.compose.project": "shop", "com.docker.compose.service": "api" };
+const sib = (name, service, st, status) => [name, service, st, status].join("\t");
+
+test("the project's other containers show as dots; a click switches the window to one", async () => {
+  const t = await makeDashboard({ dashboard: "shop-api-1", tab: "shell", overlay: "o7" });
+  fakeDocker({
+    info: inspectJson({ labels: SHOP }),
+    ps: [sib("shop-web-1", "web", "running", "Up 2 hours"), sib("shop-api-1", "api", "running", "Up 3 hours"), sib("shop-db-1", "db", "running", "Up 3 hours (unhealthy)"), sib("shop-worker-1", "worker", "exited", "Exited (1) 5 minutes ago")].join("\n"),
+  });
+  fakeHc({ address: "t40", live: [{ address: "t30", name: termName("shop-api-1", "logs"), state: "live" }] });
+  t.view.refreshInspect(t.cx);
+  await t.settle();
+  const ps = state.execs.find((e) => e[0] === "docker" && e[1] === "ps");
+  assert.ok(ps.includes("label=com.docker.compose.project=shop"));
+  const { els, texts } = t.render();
+  assert.ok(!els.has("dash-sib-shop-api-1"), "not itself");
+  for (const n of ["shop-db-1", "shop-web-1", "shop-worker-1"]) assert.ok(els.has(`dash-sib-${n}`), n);
+  assert.ok(texts.includes("db") && texts.includes("worker"));
+  assert.match(els.get("dash-sib-shop-db-1").tip, /shop-db-1.*unhealthy/);
+  t.click("dash-sib-shop-db-1");
+  await t.settle();
+  assert.equal(state.overlays.at(-1).key, "corral:shop-db-1");
+  assert.equal(state.overlays.at(-1).layout.children[0].content.props.tab, "shell", "same tab");
+  assert.deepEqual(state.closed, ["o7"], "this window closes");
+  assert.deepEqual(state.hcs.filter((a) => a[0] === "kill").map((a) => a[1]), ["t30"], "with its terminals");
+});
+
+test("no project, no siblings (and no ps)", async () => {
+  const t = await makeDashboard({ dashboard: "solo-1", tab: "logs" });
+  fakeDocker();
+  t.view.refreshInspect(t.cx);
+  await t.settle();
+  assert.ok(!state.execs.some((e) => e[0] === "docker" && e[1] === "ps"));
+  assert.ok(![...t.render().els.keys()].some((k) => k.startsWith("dash-sib-")));
 });

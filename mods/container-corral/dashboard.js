@@ -547,6 +547,7 @@ export class Dashboard extends View {
     this.polls = 0;
     this.build = null; // true: rebuild; false: pull & recreate; null: neither
     this.buildChecked = null; // the compose files it was worked out for
+    this.siblings = []; // the project's other containers: { name, service, state, status }
     Object.assign(this, LAST.get(this.name));
     if (checking()) return;
     cx.timer.every(STATS_MS, (cx) => this.poll(cx));
@@ -567,8 +568,8 @@ export class Dashboard extends View {
   }
 
   remember() {
-    const { info, latest, missing, host, build, buildChecked } = this;
-    LAST.set(this.name, { info, latest, missing, host, build, buildChecked });
+    const { info, latest, missing, host, build, buildChecked, siblings } = this;
+    LAST.set(this.name, { info, latest, missing, host, build, buildChecked, siblings });
   }
 
   poll(cx) {
@@ -607,6 +608,39 @@ export class Dashboard extends View {
       this.remember();
       cx.notify();
       this.checkRebuild(cx);
+      this.refreshSiblings(cx);
+    });
+  }
+
+  // The compose project's other containers, on the inspect cadence.
+  refreshSiblings(cx) {
+    const project = this.info?.project;
+    if (!project) {
+      if (this.siblings.length) { this.siblings = []; this.remember(); cx.notify(); }
+      return;
+    }
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("docker", ["ps", "-a", "--filter", `label=com.docker.compose.project=${project}`,
+          "--format", '{{.Names}}\t{{.Label "com.docker.compose.service"}}\t{{.State}}\t{{.Status}}'], { timeout: 10000 });
+        if (r.code !== 0) return;
+        this.siblings = r.stdout.split("\n").filter(Boolean)
+          .map((l) => { const [name, service, state, status] = l.split("\t"); return { name, service: service || name, state, status: status ?? "" }; })
+          .filter((x) => x.name !== this.name)
+          .sort((a, b) => a.service.localeCompare(b.service));
+        this.remember();
+        cx.notify();
+      } catch {
+        // keeps the last list
+      }
+    });
+  }
+
+  // Switches this window to another container: its dashboard opens on the
+  // same tab, then this one closes as ✕ would.
+  switchTo(name, cx) {
+    cx.spawn(async () => {
+      if (await openDashboard(name, this.tab)) await closeDashboard(this.name, this.overlay);
     });
   }
 
@@ -751,6 +785,17 @@ export class Dashboard extends View {
           .child(`disk r ${rate(rates?.rd)} w ${rate(rates?.wr)}`))
         .child(div().flex_none().child(`pids ${s.pids}`)));
 
+    const siblings = this.siblings.map((x) => {
+      const color = x.state === "running" && /\(unhealthy\)/.test(x.status) ? "blocked" : STATE_COLOR[x.state] ?? "unknown";
+      return h_flex().id(`dash-sib-${x.name}`).flex_none().gap(4).items_center().px(4).py(1).rounded(4)
+        .text_size(11).text_color(t.muted).cursor_pointer().hover((el) => el.bg(t.hover).text_color(t.foreground))
+        .tooltip(`${x.name} — ${x.status}. Click to switch this window to it`)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => { cx.stop_propagation(); this.switchTo(x.name, cx); })
+        .child(div().flex_none().size(6).rounded(3).bg(t[color]))
+        .child(x.service);
+    });
+
     const tabs = h_flex().gap(2)
       .children(TABS.map((tab) => {
         const on = tab === this.tab;
@@ -761,7 +806,9 @@ export class Dashboard extends View {
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_click((_e, cx) => { cx.stop_propagation(); this.switchTab(tab, cx); })
           .child(TAB_LABEL[tab]);
-      }));
+      }))
+      .child(div().flex_1())
+      .child(h_flex().flex_none().gap(2).overflow_hidden().children(siblings));
 
     return v_flex().size_full().px(12).pt(10).pb(6).gap(8).bg(t.chrome).text_color(t.foreground)
       .border_b(1).border_color(t.border)
