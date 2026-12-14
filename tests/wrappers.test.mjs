@@ -18,7 +18,9 @@ st=$(cat "$FAKE_STATE")
 case "$1" in
   inspect)
     [ "$st" = missing ] && { echo "No such object" >&2; exit 1; }
-    if [ "$2" = -f ]; then [ "$st" = running ] && echo true || echo false; else echo '[{}]'; fi ;;
+    if [ "$2" = -f ]; then [ "$st" = running ] && echo true || echo false
+    elif [ "$2" = --format ]; then cat "$FAKE_SUMMARY"
+    else echo '[{"Id":"full-json"}]'; fi ;;
   logs) echo "LOGS $*"; [ "$st" = running ] && [ -z "$FAKE_LOGS_FAIL" ] && sleep 30 ;;
   top)
     if [ "$3" = -eo ]; then
@@ -230,4 +232,41 @@ test("processes redraws in place instead of clearing the screen", async () => {
   stop(run);
   assert.doesNotMatch(run.out, /\x1b\[2J|\x1b\[3J|\x1bc/, "no full clear");
   assert.ok(run.out.split("\x1b[H").length >= 3, "moves home each redraw");
+});
+
+const SUMMARY = new URL("./inspect-summary.txt", import.meta.url).pathname;
+const plain = (out) => out.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+
+test("inspect shows a readable summary: secrets masked, compose labels folded, ports once", async () => {
+  const s = setup("running");
+  writeFileSync(s.hb, "");
+  const touch = fresh(s.hb);
+  const run = start("inspect", s, "shop-api-1", { FAKE_SUMMARY: SUMMARY });
+  await sleep(600);
+  clearInterval(touch);
+  stop(run);
+  const out = plain(run.out);
+  assert.match(out, /^shop-api-1 {2}c283ddb8251b$/m, "name without docker's leading /");
+  assert.match(out, /DB_PASSWORD=••••/);
+  assert.match(out, /API_KEY=••••/);
+  assert.doesNotMatch(out, /hunter2|abc123/);
+  assert.match(out, /LOG_LEVEL=info/);
+  assert.match(out, /herdr\.demo=1/);
+  assert.doesNotMatch(out, /com\.docker\.compose\.config-hash/);
+  assert.match(out, /\+ 10 com\.docker\.compose\.\* labels/);
+  assert.equal(out.match(/→ 3000\/tcp/g).length, 1, "the IPv6 twin of a port is dropped");
+  assert.match(out, /full JSON/);
+});
+
+test("inspect: j then Enter shows the full JSON in the pager", async () => {
+  const s = setup("running");
+  writeFileSync(s.hb, "");
+  const touch = fresh(s.hb);
+  const run = start("inspect", s, "shop-api-1", { FAKE_SUMMARY: SUMMARY });
+  await sleep(400);
+  run.child.stdin.write("j\n");
+  await sleep(400);
+  clearInterval(touch);
+  stop(run);
+  assert.match(run.out, /full-json/);
 });

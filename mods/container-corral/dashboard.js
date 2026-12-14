@@ -110,10 +110,58 @@ while :; do
   sleep "\${CORRAL_TOP_S:-2}"
 done
 `,
-  inspect: `while :; do
-  docker inspect "$name" 2>&1 | \${PAGER:-less}
-  dim "— press Enter to show it again —"
-  read _
+  inspect: `# A readable summary (the Go template below), tidied by awk: bold headings,
+# "(none)" for empty sections, a port's IPv6 twin dropped, values of
+# secret-looking variables masked, compose's own labels folded into a count.
+tpl='{{.Name}}  {{printf "%.12s" .Id}}
+  image      {{.Config.Image}}
+  state      {{.State.Status}}{{with .State.Health}} ({{.Status}}){{end}}, started {{.State.StartedAt}}
+  created    {{.Created}}
+  restarts   {{.RestartCount}} (policy: {{.HostConfig.RestartPolicy.Name}})
+  command    {{join .Config.Entrypoint " "}} {{join .Config.Cmd " "}}
+  workdir    {{or .Config.WorkingDir "/"}}, user {{or .Config.User "root (default)"}}
+
+PORTS
+{{range $p, $b := .NetworkSettings.Ports}}{{range $b}}  {{.HostIp}}:{{.HostPort}} → {{$p}}
+{{end}}{{end}}
+MOUNTS
+{{range .Mounts}}  {{.Type}}  {{.Source}} → {{.Destination}}{{if not .RW}} (read-only){{end}}
+{{end}}
+NETWORKS
+{{range $n, $c := .NetworkSettings.Networks}}  {{$n}}  {{$c.IPAddress}}{{if $c.Aliases}}  aliases {{join $c.Aliases ", "}}{{end}}
+{{end}}
+ENVIRONMENT
+{{range .Config.Env}}  {{.}}
+{{end}}
+LABELS
+{{range $k, $v := .Config.Labels}}  {{$k}}={{$v}}
+{{end}}
+HEALTH
+{{with .State.Health}}  {{.Status}}, failing streak {{.FailingStreak}}, last checks:{{range .Log}} {{.ExitCode}}{{end}}
+{{else}}  no healthcheck
+{{end}}
+'
+tidy='
+  function head(s) { if (sec != "" && !n) print "  (none)"; if (sec == "LABELS" && hidden) printf "  \\033[2m+ %d com.docker.compose.* labels\\033[0m\\n", hidden; print ""; printf "\\033[1m%s\\033[0m\\n", s; sec = s; n = 0; hidden = 0 }
+  NR == 1 { sub(/^\\//, ""); printf "\\033[1m%s\\033[0m\\n", $0; next }
+  /^[A-Z]+$/ { head($0); next }
+  /^ *$/ { next }
+  sec == "PORTS" { k = $0; sub(/^ *[^ ]*:/, "", k); if (seen[k]++) next }
+  sec == "ENVIRONMENT" {
+    i = index($0, "="); name = substr($0, 3, i - 3)
+    if (toupper(name) ~ /PASS|SECRET|TOKEN|KEY|CREDENTIAL|PRIVATE/) { print substr($0, 1, i) "••••"; n++; next }
+  }
+  sec == "LABELS" && /^  com\\.docker\\.compose\\./ { hidden++; next }
+  { print; if (sec != "") n++ }
+  END { head("") }
+'
+while :; do
+  printf '\\033[H\\033[2J'
+  docker inspect --format "$tpl" "$name" 2>&1 | awk "$tidy" | sed '$d'
+  echo
+  dim "— Enter: refresh. j then Enter: the full JSON in the pager —"
+  read ans
+  case "$ans" in j*|J*) docker inspect "$name" 2>&1 | \${PAGER:-less} ;; esac
 done
 `,
 };

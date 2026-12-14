@@ -1,0 +1,40 @@
+/shop-api-1  c283ddb8251b
+  image      shop-api
+  state      running (healthy), started 2026-12-14T09:49:00.212573332Z
+  created    2026-12-14T09:49:00.042710431Z
+  restarts   0 (policy: no)
+  command     sh -c i=0; while :; do i=$((i+1)); echo "$(date +%T) GET /orders/$i 200 $((RANDOM%90+5))ms"; [ $((i%7)) = 0 ] && echo "$(date +%T) WARN slow query on orders ($((RANDOM%900+300))ms)"; j=0; while [ $j -lt $((RANDOM%60000+20000)) ]; do j=$((j+1)); done; sleep 1; done
+  workdir    /  user 
+
+PORTS
+  0.0.0.0:13000 → 3000/tcp
+  :::13000 → 3000/tcp
+
+MOUNTS
+  bind  /w/shop → /src (read-only)
+
+NETWORKS
+  shop_default  172.19.0.2  aliases shop-api-1, api
+
+ENVIRONMENT
+  API_KEY=abc123
+  DB_PASSWORD=hunter2
+  LOG_LEVEL=info
+  PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+LABELS
+  com.docker.compose.config-hash=360b2c6a6125dbd4c4267567991be6b3902f700bc0ed3788ce0a48ab1455391b
+  com.docker.compose.container-number=1
+  com.docker.compose.depends_on=
+  com.docker.compose.image=sha256:3d96618cf8d3cb531573e91aa415fa8a2a3eb739b2524e0963d6a654583b0686
+  com.docker.compose.oneoff=False
+  com.docker.compose.project=shop
+  com.docker.compose.project.config_files=/w/shop/compose.yml
+  com.docker.compose.project.working_dir=/w/shop
+  com.docker.compose.service=api
+  com.docker.compose.version=5.8.1
+  herdr.demo=1
+
+HEALTH
+  healthy, failing streak 0, last checks: 0 0 0 0 0
+
