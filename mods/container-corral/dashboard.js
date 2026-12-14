@@ -11,7 +11,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { appHome, exec, hc, notify, openOverlay, closeOverlay, theme, checking, props } from "herdr";
-import { STATE_COLOR, errText, loadJSON, portUrl, remoteHost } from "./common.js";
+import { STATE_COLOR, errText, portUrl, remoteHost } from "./common.js";
 
 export const TABS = ["logs", "shell", "top", "inspect"];
 export const HEADER_PX = 150;
@@ -177,6 +177,10 @@ const STATS_MS = 2000;
 const BEAT_MS = 3000;
 const INSPECT_EVERY = 3; // polls between inspects: state changes show within 6 s
 const SAMPLES = 60;
+// Each container's samples, kept in module scope: Herdr shares a module between
+// copies of the mod, and rebuilds the header (new props, so a localStorage of
+// its own) on every tab switch. Gone when Herdr restarts, which is fine.
+const HISTORY = new Map();
 // Charts scale to their own peak so changes show; CPU never below this, so a
 // near-idle container doesn't look busy. Memory's limit is in the text.
 export const CPU_FLOOR = 5;
@@ -270,7 +274,7 @@ export class Dashboard extends View {
     this.name = p.dashboard;
     this.tab = p.tab ?? "logs";
     this.overlay = p.overlay ?? null;
-    this.samples = loadJSON(`corral.samples.${this.name}`, []);
+    this.samples = HISTORY.get(this.name) ?? [];
     this.latest = null;
     this.info = null;
     this.missing = false;
@@ -305,7 +309,7 @@ export class Dashboard extends View {
           const s = parseStats(line);
           this.latest = s;
           this.samples = [...this.samples, { t: Date.now(), cpu: s.cpu, mem: s.mem, limit: s.limit }].slice(-SAMPLES);
-          localStorage.setItem(`corral.samples.${this.name}`, JSON.stringify(this.samples));
+          HISTORY.set(this.name, this.samples);
           ok = true;
         }
       } catch {

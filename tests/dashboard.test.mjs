@@ -157,19 +157,19 @@ test("the header draws CPU against a 5 % floor and memory against its peak", asy
   assert.equal(CPU_FLOOR, 5);
 });
 
-test("samples survive the header being rebuilt, and 60 are kept", async () => {
-  const a = await makeDashboard({ dashboard: "shop-api-1", tab: "logs" });
+test("samples survive a tab switch (other props, so another localStorage), and 60 are kept", async () => {
+  const a = await makeDashboard({ dashboard: "hist-api-1", tab: "logs" });
   fakeDocker();
   a.view.poll(a.cx);
   a.view.poll(a.cx);
   await a.settle();
   assert.equal(a.view.samples.length, 2);
-  const b = await makeDashboard({ dashboard: "shop-api-1", tab: "shell" }, { keep: true });
+  const b = await makeDashboard({ dashboard: "hist-api-1", tab: "shell" }, { keep: true });
   assert.equal(b.view.samples.length, 2, "a rebuilt header keeps the history");
   for (let i = 0; i < 65; i++) b.view.poll(b.cx);
   await b.settle();
   assert.equal(b.view.samples.length, 60);
-  const other = await makeDashboard({ dashboard: "shop-web-1", tab: "logs" }, { keep: true });
+  const other = await makeDashboard({ dashboard: "hist-web-1", tab: "logs" }, { keep: true });
   assert.equal(other.view.samples.length, 0, "history is per container");
 });
 

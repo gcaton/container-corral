@@ -2,7 +2,6 @@
 // herdr), so main.js can run under Node. Elements record what tests need:
 // their text, tooltip and handlers, by id.
 
-const store = new Map();
 
 export const state = {
   els: new Map(), // id → { tip, click, hover }
@@ -21,7 +20,7 @@ export const state = {
 };
 
 export function reset() {
-  store.clear();
+  stores.clear();
   state.els.clear();
   state.texts.length = 0;
   state.notes.length = 0;
@@ -99,7 +98,15 @@ export const checking = () => state.checking;
 export const readTextFile = async (path) => (state.files.has(path) ? "x" : null);
 export const nextCommand = () => new Promise(() => {});
 
+// As in Herdr, views share localStorage only when their mod and props match:
+// each props value gets its own store.
+const stores = new Map();
+const scoped = () => {
+  const key = JSON.stringify(state.props ?? {});
+  if (!stores.has(key)) stores.set(key, new Map());
+  return stores.get(key);
+};
 globalThis.localStorage = {
-  getItem: (k) => (store.has(k) ? store.get(k) : null),
-  setItem: (k, v) => store.set(k, String(v)),
+  getItem: (k) => (scoped().has(k) ? scoped().get(k) : null),
+  setItem: (k, v) => scoped().set(k, String(v)),
 };
