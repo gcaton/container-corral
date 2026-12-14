@@ -283,3 +283,14 @@ test("Herdr's close hook (every tab switch) kills nothing", async () => {
   assert.ok(!state.hcs.some((a) => a[0] === "kill"));
   assert.ok(!state.execs.some((e) => e[0] === "rm"));
 });
+
+test("a stop made elsewhere shows within three polls, although stats still answer", async () => {
+  const t = await makeDashboard({ dashboard: "shop-api-1", tab: "logs" });
+  fakeDocker();
+  t.view.refreshInspect(t.cx);
+  await t.settle();
+  fakeDocker({ info: inspectJson({ status: "exited", exitCode: 0 }) });
+  for (let i = 0; i < 3; i++) t.view.poll(t.cx);
+  await t.settle();
+  assert.equal(t.view.info.state, "exited");
+});
