@@ -88,10 +88,10 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
   - `compose -p <project> start|stop|restart|rm -f|logs`
   - `system prune -f`
   - `compose … --profile '*' config --format json`, once per project whose files are here, to see which services build
-  - for an open dashboard: `stats --no-stream --format '{{json .}}' <name>`, `inspect <name>`, `start|stop|restart <name>`
+  - for an open dashboard: `stats --no-stream --format '{{json .}}' <name>`, `inspect <name>`, `start|stop|restart <name>`; in its tab terminals also `logs -f`, `exec -it`, `top -eo …`, `events --since 24h --until <now> --filter container=<name>`, `inspect --format <template>`, `diff`, `compose … --profile '*' config <service>`
 - Tabs it opens with `run("tab.new", { name, argv | folder })`: logs, `exec -it … sh -c 'command -v bash && exec bash || exec sh'`, `inspect | $PAGER`, and compose `up -d`/`pull`/`down`. The compose commands pass `--project-directory`, every `-f` and `--env-file` taken from the containers' compose labels.
 - The dashboard window: `openOverlay({ kind: "window", key: "corral:<name>", width: 760, height: 520, layout: { type: "column", children: [ { type: "block", size: { px: 150 }, content: { mod: "container-corral", props: { dashboard: <name>, tab } } }, { type: "block", content: { terminal: <address> } } ] } })`. Switching tabs opens the same key again with the tab's terminal. ⤢ opens the same key again at the next of 760×520, 0.7×0.75, 0.95×0.9 (a share of Herdr's window); the size is a module-level variable, so every dashboard and tab switch uses it until Herdr restarts. Herdr windows can't be resized by dragging, and reopening with the same key does resize one.
-- The tabs' terminals: `hc(["run", "--bg", "--json", "--no-parent", "--rm", "--name", "corral-<fnv1a-32 of the name, 8 hex>-<logs|shell|top|inspect>-<first 4 hex of the fnv1a-32 of the tab's script>", "--", "sh", "-c", <wrapper>, "sh", <heartbeat file>, <name>])`, found again with `hc(["ls", "--json"])` by name, ended with `hc(["kill", <address>])`. Starting a tab also ends that container's terminals for the same tab with another fingerprint, so an update to the mod doesn't leave old scripts showing.
+- The tabs' terminals: `hc(["run", "--bg", "--json", "--no-parent", "--rm", "--name", "corral-<fnv1a-32 of the name, 8 hex>-<logs|errors|shell|top|history|inspect|changes|compose>-<first 4 hex of the fnv1a-32 of the tab's script>", "--", "sh", "-c", <wrapper>, "sh", <heartbeat file>, <name>])`, found again with `hc(["ls", "--json"])` by name, ended with `hc(["kill", <address>])`. Starting a tab also ends that container's terminals for the same tab with another fingerprint, so an update to the mod doesn't leave old scripts showing.
 - The heartbeat: `<appHome()>/cache/container-corral/<hash>.alive`, created (`touch`) when a dashboard opens, refreshed (`touch -c`) every 3 s by its header, removed by ✕. Each wrapper starts a background loop that, every 3 s, runs `kill -TERM 0` (its whole process group) once the file is missing or more than 20 s old.
 - It reads the compose files named in those labels, outside its own folder, only to check that they exist. It opens port URLs with `cx.open_url`. It makes no network requests of its own.
 
@@ -111,6 +111,12 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
 - Herdr rebuilds the header on every tab switch (and calls its `close`), so keep nothing in it that must survive: terminals are found by name, samples are in a module-level map (Herdr shares a module between copies), and `close` must not end anything. Not `localStorage`: views share it only when their mod and props match, and each tab has its own props.
 - A terminal swapped out of a window keeps running; and a timed heartbeat that recreates the file would undo ✕, so only opening may create it.
 - In a non-interactive `sh`, background jobs get `/dev/null` as stdin: run the shell in the foreground and the heartbeat watch in the background, not the other way round.
+- `docker stats` answers zeros for a stopped container, which would flatten the charts: skip it unless the container is running.
+- `docker stats` rounds NetIO/BlockIO to about 3 figures, so rates need a window (20 s), not two polls.
+- In `docker inspect --format` and `docker events --format`, read keys that may be missing (`State.Health`, event attributes) with `index`: docker treats a missing key as an error and prints nothing else.
+- Every healthcheck adds three `exec_*` events per container, and the daemon keeps only its last 256 events in all, so on a host with healthchecks `docker events --since 24h` may reach back only a minute or two.
+- `hc run` has no option for environment variables: run `env VAR=value cmd` as the argv.
+- `compose config` fills in variables, so its output shows secrets in plain text: mask before showing it.
 - Built and tested on Linux with herdr-app 0.1.21; the tabs need `sh` (and `less` or `$PAGER`), so not Windows.
 - It assumes `docker` (with compose v2) is on PATH; Podman's docker shim mostly works. It doesn't virtualise long lists.
 
@@ -126,5 +132,8 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
 - `/`, typing, `enter`, `j`/`k`, `enter` open the dashboard of the selected row; `l` opens its logs in a tab.
 - Clicking a running container opens its dashboard: the charts fill within 10 s, every tab shows its terminal, and the shell takes input.
 - With Logs showing, `docker stop` then `docker start` keeps the window open, prints the waiting line, and resumes with nothing repeated; `compose up -d --force-recreate` does the same.
+- `docker kill` on a container with its dashboard open shows "Exited 137: killed (SIGKILL, or a stop that timed out) · N s ago" in red, the charts keep their history, and History lists "died: exit 137, …".
+- `--health-cmd 'echo nope; exit 1'` shows "Health check failing (N in a row): nope" in the header and "last failure: nope" in Inspect.
+- An env var `DB_URL=postgres://app:pw@db/x` shows as `postgres://app:••••@db/x` in Inspect and Compose.
 - ✕ closes the window, and `hc ls` then lists no `corral-*` terminals.
 - `herdr-app check mods/container-corral` passes.

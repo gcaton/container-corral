@@ -428,3 +428,18 @@ test("compose explains when the files aren't on this machine", async () => {
   stop(run);
   assert.match(plain(run.out), /\/nowhere\/compose\.yml isn't on this machine/);
 });
+
+test("ctrl-c in Errors stops the pipe, not the tab, and it follows again", async () => {
+  const s = setup("running");
+  writeFileSync(s.hb, "");
+  const touch = fresh(s.hb);
+  const calls = file(s, "calls", "");
+  const run = start("errors", s, "shop-api-1", { FAKE_CALLS: calls, FAKE_LOG_LINES: file(s, "lines", "ERROR one\n") });
+  await sleep(500);
+  process.kill(-run.child.pid, "SIGINT");
+  const ended = await within(run.exited, 1200);
+  clearInterval(touch);
+  stop(run);
+  assert.equal(ended, false, "ctrl-c ended the wrapper");
+  assert.ok(readFileSync(calls, "utf8").split("\n").filter((l) => l.startsWith("LOGS")).length >= 2, "follows again");
+});
