@@ -7,7 +7,7 @@ import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { exec, theme, run, notify, window, checking, nextCommand, props } from "herdr";
 import { STATE_COLOR, tint, parsePorts, remoteHost, dotColor, loadJSON, errText, portUrl, composeBase, TAB_SCRIPT, filesHere, composeBuilds, rebuildTab, rebuildTip, NO_PROJECT, parsePs } from "./common.js";
 import { Dashboard, openDashboard as openDashboardWindow } from "./dashboard.js";
-import { Graph } from "./graph.js";
+import { Graph, openGraph } from "./graph.js";
 
 const POLL_MS = 4000;
 const STATS_MS = 10000;
@@ -894,6 +894,7 @@ export default class Containers extends View {
         break;
       case "s": if (c?.state === "running") this.openShell(c); break;
       case "i": if (c) this.openInspect(c); break;
+      case "g": this.openGraph(c ? c.project : g?.name); break;
       case "y": if (c) this.copy(c, m.shift, cx); break;
       case "x":
         if (!c || this.busy[c.id]) break;
@@ -1039,6 +1040,20 @@ export default class Containers extends View {
       .on_click((_e, cx) => { cx.stop_propagation(); cx.open_url(url); });
   }
 
+  // A compose project's files, when they are on this machine (what its
+  // connectivity graph is read from); null otherwise.
+  graphInfo(project) {
+    if (!project || project === NO_PROJECT) return null;
+    const items = this.containers.filter((c) => c.project === project);
+    const info = items.find((c) => c.compose)?.compose ?? this.composeProjects().get(project);
+    return info && this.composeLocal[composeKey(project, info)] ? info : null;
+  }
+
+  openGraph(project) {
+    const info = this.graphInfo(project);
+    if (info) openGraph(project, info, this.containers.filter((c) => c.project === project).length);
+  }
+
   groupActions(t, g, up, info) {
     const stopped = g.items.filter((c) => c.state === "exited" || c.state === "created" || c.state === "dead").length;
     const rmKey = `grm-${g.name}`;
@@ -1058,6 +1073,8 @@ export default class Containers extends View {
         armed ? `Click again to remove ${stopped} stopped` : "Remove the project's stopped containers",
         (cx) => { if (this.confirmed(rmKey, cx)) this.actProject(g.name, "rm", cx); }, armed ? t.blocked : null)))
       .child(this.button(t, `glogs-${g.name}`, "logs", "Follow project logs in a new tab", () => this.openProjectLogs(g.name)))
+      .when(Boolean(this.graphInfo(g.name)), (el) => el.child(this.button(t, `ggraph-${g.name}`, "graph", "Connectivity graph (g)",
+        () => this.openGraph(g.name))))
       .when(Boolean(info), (el) => el.child(this.button(t, `gmore-${g.name}`, "⋯",
         open ? "Hide compose actions" : "Compose actions: up, pull, down, folder",
         (cx) => { this.moreOpen = open ? null : g.name; cx.notify(); }, open ? t.foreground : null)));
@@ -1154,6 +1171,7 @@ export default class Containers extends View {
     const keys = [
       ["↑ ↓  j k", "move"], ["enter", "dashboard, or fold a group"], ["← →", "fold, unfold the group"],
       ["l", "logs"], ["s", "shell"], ["i", "inspect"], ["y  Y", "copy name, full ID"],
+      ["g", "graph of the compose project"],
       ["x", "stop (press twice) or start"], ["r", "restart (press twice)"],
       ["/", "filter"], ["esc", "clear"], ["?", "hide this"],
     ];

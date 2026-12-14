@@ -25,6 +25,13 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
 3. Ports (links in `accent`), "restarts N", "disk r 0 B/s w 1.0 kB/s" (tooltip: the totals since it started), "pids N", 11px in `dim`. Rates come from `docker stats`' NetIO/BlockIO totals over the last 20 s of samples (`ioRates`), not the last two: docker rounds them to about 3 figures, so 2 s deltas are mostly 0 with spikes; a counter that went down (a restart) shows "–". The network chart's bars are the same windowed rate at each sample. The row starts with a problem line when there is one (`problemLine`), in `blocked` (or `dim` for a clean exit) on a 12 % tint of that colour with a 2px left bar in it, cut to fit, its tooltip the whole text: why a stopped container stopped ("Exited 137: out of memory (OOM killed) · 3 min ago": the exit code's usual meaning, OOM from `State.OOMKilled`, docker's `State.Error`, and when), a restart loop ("Restarting, 4 restarts so far; last exit 1: error"), "Created, never started", or for an unhealthy container "Health check failing (3 in a row): <last line of the last failing check's output>" with the whole output in the tooltip. Secret-looking values are masked as in Inspect.
 4. The tabs Logs · Errors · Shell · Processes · Inspect · Changes · Compose (11.5px; Compose only for a container with compose labels); the active one is semibold in `accent` with a 2px `accent` underline and a 10 % accent tint; the row sits on a `border` line that ends the header.
 
+**The graph** is a Herdr window (760×420 for a project of up to 6 containers, 0.7×0.6 of the app up to 16, 0.86×0.8 beyond) for one compose project. A header row: the project name (13px, semibold), "28 services, 44 links" in `muted`, then on the right a legend (a solid rule "depends on", a dashed one "mentioned in config", 11px `dim`), ↻ and ✕. Below, in a scroll area, a canvas:
+
+1. Services in columns, left to right, a service to the left of what it depends on. Each is a 168×44 box (6px corners, `border`): the state dot, the service name (12px), "×N" when it has several containers, its published host ports under the name (10px, `dim`) when running, and at its right edge one 8px dot per hub it uses, in the hub's colour (filled for depends on, a ring for mentioned).
+2. Lines: a 1.1px curve in `muted` from the right edge of a box to the left edge of the one it depends on, with a small filled arrowhead; dashed (4, 3) for "mentioned in config".
+3. Hubs (services six or more others link to) in their own column at the far right, most used first: a 150×44 box tinted in its colour (`working`, `done`, `blocked`, `idle`, `unknown`, in that order) with its name and "used by 14". No lines run to a hub until it is hovered.
+4. "not linked" (10.5px, `dim`) over a wrapped strip of the services with no links at all.
+
 ## How it behaves
 
 - **Live data.** The list refreshes every 4 s and stats every 10 s. One failed poll (a timeout, a busy daemon) keeps the list with the stale note; the error screen ("Docker isn't reachable") takes over after 3 failures in a row, or at once when no list has loaded yet. Disk use refreshes every 60 s. All polling pauses while the Herdr window is hidden (exits from that gap are reported when it returns) and stops while the panel's layout block is hidden (nothing is reported for that time; the panel starts fresh when shown).
@@ -72,19 +79,29 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
   - `x` stops a running container on a second press within 3 s (the row reads "x again to stop" meanwhile), and starts or unpauses one at once; `r` restarts on a second press. Removing stays on the mouse.
   - `?` shows or hides the list of keys
   - `enter` opens the dashboard, `l` logs in a tab, `s` a shell, `i` inspect, `y` copies the name (shift: the ID)
+  - `g` opens the graph of the selected container's project, or of the selected header
   - `esc` hides the key list if it's open, else clears the selection and the filter
 
   In the filter, `enter` or ↓ jumps to the list and `esc` clears it.
+- **The graph**: `graph` among a project header's hover buttons, and `g`, open it; both are there only when the project's compose files are on this machine. The header click still folds the group.
+  - It is read once, on opening and on ↻ (or `r`), from `docker compose … --profile '*' config --format json`. Every service is a box, whether or not it has a container.
+  - A solid line `A → B`: `B` is in `A`'s `depends_on` or `links`. A dashed line: no solid one, and one of `A`'s environment values names `B` (its service name, `container_name` or a network alias) where a host goes: the name is the whole value or follows `://`, `@` or `=`, and is followed by `:<port>`, `,`, `;`, `/` or the end. So `http://log:5341` and `Server=db,1433` count and `/var/log/app.log` does not. Sharing a network adds nothing.
+  - A service with links from 6 or more others is a hub: no lines at rest, a tag on each user, its own column. Hovering a hub draws its lines in its colour; hovering a tag draws that one.
+  - Columns: a service's column is its longest path to a service that links to nothing (links into hubs don't count; a link that closes a cycle is ignored for this and still drawn). Rows are ordered to keep lines short (4 passes of sorting each column by the mean row of its neighbours in the next), services with nothing but tags below the rest. The same files always give the same picture.
+  - Hovering a box lights its lines and neighbours and dims the rest. Its tooltip lists the state, "depends on: …", "mentions: …", "used by: …".
+  - Container states come from `docker ps -a --filter label=com.docker.compose.project=<project>` every 4 s (not while the app window is hidden). No container: a `dim` dot, "not created". Several: "×N" and the worst state. If the poll fails the dots dim and keep their last state.
+  - Clicking a box with exactly one container opens that container's dashboard. `esc` or ✕ closes the window.
+  - If compose can't read the files, the window shows compose's error and ↻. With no links: the boxes and "No links are declared in this project's compose files."
 - **Errors**: if docker can't be reached, the list shows "Docker isn't reachable" in `blocked` and the error text. "Permission denied" gets a hint about docker group membership.
 - **Saved settings**: the mode and collapsed groups are kept in `localStorage`. Each dashboard's last 60 samples are kept in a module-level map.
 
 ## Built from
 
-- The panel's view class in `mods/container-corral/main.js`; the dashboard in `dashboard.js`; helpers both use in `common.js`. Given `dashboard` in `props()`, `main.js`'s view becomes the dashboard header. `mod.json`: `place: right`, `size: 320`, `focusable: true`, and a palette entry "Docker containers" (`mod.open`).
+- The panel's view class in `mods/container-corral/main.js`; the dashboard in `dashboard.js`; the graph in `graph.js` (`composeGraph(config)` → nodes and edges, `layoutGraph(graph)` → hubs, columns, rows, and the `Graph` view; given `graph` in `props()`, `main.js`'s view becomes it); helpers all use in `common.js`. Given `dashboard` in `props()`, `main.js`'s view becomes the dashboard header. `mod.json`: `place: right`, `size: 320`, `focusable: true`, and a palette entry "Docker containers" (`mod.open`).
 - Imports:
-  - `gpui-kit`: `View`, `div`
+  - `gpui-kit`: `View`, `div`, and for the graph `PathBuilder`
   - `gpui-base`: `v_flex`, `h_flex`, `InputState`, `Input`
-  - `herdr`: `exec`, `theme`, `run`, `notify`, `window`, `checking`, `readTextFile`, `nextCommand`, `props`, and for the dashboard `hc`, `openOverlay`, `closeOverlay`, `appHome`
+  - `herdr`: `exec`, `theme`, `run`, `notify`, `window`, `checking`, `readTextFile`, `nextCommand`, `props`, and for the dashboard `hc`, `openOverlay`, `closeOverlay`, `appHome` (the graph: `openOverlay`, `closeOverlay`)
 - Programs it runs (all `docker`, through `exec` with argument arrays):
   - `ps -a --no-trunc --format '{{json .}}'`
   - `stats --no-stream`
@@ -102,6 +119,7 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
 - The view terminal: one per window, for every tab but Shell. Each tab's script is a shell function; the main loop reads `<appHome()>/cache/container-corral/<hash>.tab` (written with `sh -c 'printf %s "$1" > "$2"'`; anything unknown means Logs), resets the terminal (`stty sane`, cursor shown, screen and scrollback cleared) and runs the tab in a subshell. A watcher compares the file every 0.2 s and on a change sends TERM to the process group: the tab's subshell and what it runs (`docker logs`, the pager) end; the main shell and both watchers catch TERM (`trap : TERM`, so their own children still get the default). The heartbeat watcher ends the group with TERM, then KILL a second later. Herdr can only swap a window's terminal by rebuilding the window, which flashes; Shell keeps its own terminal so a session survives a look at other tabs.
 - The heartbeat: `<appHome()>/cache/container-corral/<hash>.alive`, created (`touch`) when a dashboard opens, refreshed (`touch -c`) every 3 s by its header, removed by ✕. Each wrapper starts a background loop that, every 3 s, runs `kill -TERM 0` (its whole process group) once the file is missing or more than 20 s old.
 - It reads the compose files named in those labels, outside its own folder, only to check that they exist. It opens port URLs with `cx.open_url`. It makes no network requests of its own.
+- The graph window: `openOverlay({ mod: "container-corral", kind: "window", key: "corral-graph:<project>", width, height, props: { graph: { project, info: { dir, files, envFiles } } } })`, no `keep`. Lines are `PathBuilder.stroke(w).move_to(…).cubic_bezier_to(…)` (`.dash_array([4, 3])` when dashed) and arrowheads `PathBuilder.fill().add_polygon(…)`, painted with `globalThis.window.paint_path(path, color)` as children of a `relative` canvas of the graph's size, before the absolutely positioned boxes.
 
 ## Watch out
 
@@ -125,7 +143,9 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
 - In `docker inspect --format` and `docker events --format`, read keys that may be missing (`State.Health`) with `index`: docker treats a missing key as an error and prints nothing else.
 - Every healthcheck adds three `exec_*` events per container, and the daemon keeps only its last 256 events in all, so on a host with healthchecks `docker events --since 24h` may reach back only a minute or two: too little for a per-container history.
 - `hc run` has no option for environment variables: run `env VAR=value cmd` as the argv.
-- `compose config` fills in variables, so its output shows secrets in plain text: mask before showing it.
+- `compose config` fills in variables, so its output shows secrets in plain text: mask before showing it. The graph reads environment values only to look for service names: none may reach its text, tooltips, errors or storage.
+- `paint_path` is a method of the app window (`globalThis.window`), not of the view's `cx`; importing `window` from `herdr` shadows it. A path's pixel coordinates are relative to the element it is a child of. `herdr-app check` doesn't render the graph, so open it to see an error.
+- A project where most services use the same database, queue and log server is unreadable with every line drawn: hubs must be tags.
 - Built and tested on Linux with herdr-app 0.1.21; the tabs need `sh` (and `less` or `$PAGER`), so not Windows.
 - It assumes `docker` (with compose v2) is on PATH; Podman's docker shim mostly works. It doesn't virtualise long lists.
 
@@ -147,4 +167,7 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
 - `--health-cmd 'echo nope; exit 1'` shows "Health check failing (N in a row): nope" in the header and "last failure: nope" in Inspect.
 - An env var `DB_URL=postgres://app:pw@db/x` shows as `postgres://app:••••@db/x` in Inspect and Compose.
 - ✕ closes the window, and `hc ls` then lists no `corral-*` terminals.
+- Hovering a compose project's header shows `graph`; it opens a window with one box per service in the compose files, lines running left to right from a service to what it depends on, and a stopped project still draws.
+- In a project where 6 services depend on `db`, `db` sits apart on the right with no lines to it, each of the 6 carries its coloured dot, and hovering `db` draws the 6 lines.
+- A service whose environment has `postgres://app:pw@db/x` and no `depends_on` gets a dashed line (or ring tag) to `db`, and neither `pw` nor the URL appears anywhere in the window.
 - `herdr-app check mods/container-corral` passes.

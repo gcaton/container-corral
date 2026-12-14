@@ -772,3 +772,70 @@ test("an empty list offers the way out", async () => {
   assert.equal(t.view.query, "");
   assert.ok(t.render().els.has("row-z"));
 });
+
+// ── connectivity graph ───────────────────────────────────────────────────────
+
+async function shopHere(here = true) {
+  const t = makeView();
+  if (here) for (const f of ["/w/shop/a.yml", "/w/shop/b.yml"]) state.files.add(f);
+  await load(t, [
+    psLine({ id: "a", labels: COMPOSE("shop", "api") }),
+    psLine({ id: "w", labels: COMPOSE("shop", "web") }),
+    psLine({ id: "solo" }),
+  ]);
+  return t;
+}
+const SHOP_INFO = { dir: "/w/shop", files: ["/w/shop/a.yml", "/w/shop/b.yml"], envFiles: ["/w/shop/.env"] };
+
+test("the graph button shows only when the project's compose files are here", async () => {
+  const t = await shopHere();
+  t.view.hoveredGroup = "shop";
+  const { els } = t.render();
+  assert.equal(els.get("ggraph-shop").tip, "Connectivity graph (g)");
+
+  const u = await shopHere(false);
+  u.view.hoveredGroup = "shop";
+  assert.ok(!u.render().els.has("ggraph-shop"));
+});
+
+test("the graph button opens the graph window and doesn't fold the group", async () => {
+  const t = await shopHere();
+  t.view.hoveredGroup = "shop";
+  t.render();
+  t.click("ggraph-shop");
+  assert.equal(state.overlays.length, 1);
+  const spec = state.overlays[0];
+  assert.equal(spec.mod, "container-corral");
+  assert.equal(spec.kind, "window");
+  assert.equal(spec.key, "corral-graph:shop");
+  assert.ok(!("keep" in spec));
+  assert.deepEqual(spec.props, { graph: { project: "shop", info: SHOP_INFO } });
+  assert.ok(t.cx.stopped > 0);
+  assert.ok(!t.view.collapsed.shop);
+});
+
+test("g opens the graph for the selected header, or the selected container's project", async () => {
+  const t = await shopHere();
+  t.view.selected = t.view.entries().find((e) => e.group?.name === "shop").key;
+  t.key("g");
+  t.view.selected = "w";
+  t.key("g");
+  assert.deepEqual(state.overlays.map((o) => o.key), ["corral-graph:shop", "corral-graph:shop"]);
+});
+
+test("g does nothing for standalone containers or when the files aren't here", async () => {
+  const t = await shopHere();
+  t.view.selected = "solo";
+  t.key("g");
+  const u = await shopHere(false);
+  u.view.selected = "w";
+  u.key("g");
+  assert.equal(state.overlays.length, 0);
+});
+
+test("the help lists g", async () => {
+  const t = await shopHere();
+  t.view.help = true;
+  const { texts } = t.render();
+  assert.ok(texts.includes("g") && texts.includes("graph of the compose project"));
+});
