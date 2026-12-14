@@ -26,26 +26,29 @@ export { state };
 
 // A view plus the Context its handlers get. `settle()` runs spawned work to
 // the end; `fire()` runs pending timers.
-export function makeView({ focused = false } = {}) {
-  reset();
+// A fake Context plus the helpers tests drive views with. `settle()` runs
+// spawned work to the end; `fire()` runs pending one-shot timers;
+// `tick()` runs every repeating timer once.
+function harness(view, props, { focused = false } = {}) {
   const pending = [];
   let timers = [];
+  const every = [];
   const cx = {
     clipboard: null,
     opened: [],
+    stopped: 0,
     spawn: (f) => pending.push(f(cx)),
     notify() {},
-    stop_propagation() {},
+    stop_propagation() { cx.stopped++; },
     write_to_clipboard(t) { cx.clipboard = t; },
     open_url(u) { cx.opened.push(u); },
     focus_handle: () => ({ focused, focus() { this.focused = true; }, is_focused() { return this.focused; } }),
     timer: {
       after(ms, f) { const t = { ms, f, dead: false, cancel() { t.dead = true; } }; timers.push(t); return t; },
-      every() { return { cancel() {} }; },
+      every(ms, f) { every.push({ ms, f }); return { cancel() {} }; },
     },
   };
-  const view = new Containers();
-  view.init({}, cx);
+  view.init(props, cx);
   return {
     view,
     cx,
@@ -56,6 +59,9 @@ export function makeView({ focused = false } = {}) {
       const due = timers;
       timers = [];
       for (const t of due) if (!t.dead) t.f(cx);
+    },
+    tick() {
+      for (const t of every) t.f(cx);
     },
     render() {
       state.els.clear();
@@ -72,6 +78,22 @@ export function makeView({ focused = false } = {}) {
       view.onKey({ key, modifiers: { shift: false, control: false, alt: false, platform: false }, ...extra }, cx);
     },
   };
+}
+
+// A panel view.
+export function makeView({ focused = false, props = {} } = {}) {
+  reset();
+  return harness(new Containers(), props, { focused });
+}
+
+// A dashboard header. `keep` leaves the stub's state (and localStorage) as it
+// is, as when Herdr rebuilds the header on a tab switch. `live` lets init start
+// its timers and first fetches (checking() false).
+export async function makeDashboard(props, { keep = false, live = false } = {}) {
+  if (!keep) reset();
+  state.checking = !live;
+  const { Dashboard } = await loadModule("dashboard.js");
+  return harness(new Dashboard(), props);
 }
 
 // One `docker ps --format '{{json .}}'` line.

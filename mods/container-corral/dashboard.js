@@ -8,8 +8,10 @@
 // never ends by itself; it ends its process group once the header's heartbeat
 // file goes stale, so a window closed any way leaves nothing running.
 
-import { appHome, exec, hc, notify, openOverlay, closeOverlay } from "herdr";
-import { errText } from "./common.js";
+import { View, div } from "gpui-kit";
+import { v_flex, h_flex } from "gpui-base";
+import { appHome, exec, hc, notify, openOverlay, closeOverlay, theme, checking } from "herdr";
+import { STATE_COLOR, errText, loadJSON, portUrl, remoteHost } from "./common.js";
 
 export const TABS = ["logs", "shell", "top", "inspect"];
 export const HEADER_PX = 150;
@@ -166,4 +168,276 @@ export async function closeDashboard(name, overlayId) {
     }
   }
   if (overlayId) closeOverlay(overlayId);
+}
+
+// ---- The header ----
+
+const STATS_MS = 2000;
+const BEAT_MS = 3000;
+const INSPECT_EVERY = 3; // polls between inspects: state changes show within 6 s
+const SAMPLES = 60;
+
+const UNITS = { b: 1, kb: 1e3, mb: 1e6, gb: 1e9, tb: 1e12, kib: 2 ** 10, mib: 2 ** 20, gib: 2 ** 30, tib: 2 ** 40 };
+
+// "210.5MiB" → bytes; 0 when it can't tell.
+export function parseSize(text) {
+  const m = /^\s*([\d.]+)\s*([a-z]*)\s*$/i.exec(text ?? "");
+  if (!m) return 0;
+  return Math.round(parseFloat(m[1]) * (UNITS[m[2].toLowerCase() || "b"] ?? 1));
+}
+
+// One `docker stats --format '{{json .}}'` line.
+export function parseStats(line) {
+  const j = JSON.parse(line);
+  const [mem, limit] = (j.MemUsage ?? "").split("/").map(parseSize);
+  return { cpu: parseFloat(j.CPUPerc) || 0, mem: mem ?? 0, limit: limit ?? 0, net: j.NetIO ?? "", block: j.BlockIO ?? "", pids: j.PIDs ?? "" };
+}
+
+// One element of `docker inspect` output.
+export function parseInspect(j) {
+  const labels = j.Config?.Labels ?? {};
+  const ports = [];
+  const seen = new Set();
+  for (const [spec, binds] of Object.entries(j.NetworkSettings?.Ports ?? {})) {
+    const [cport, proto] = spec.split("/");
+    for (const b of binds ?? []) {
+      const tcp = proto === "tcp";
+      const label = tcp ? `${b.HostPort}→${cport}` : `${b.HostPort}→${cport}/${proto}`;
+      if (seen.has(label)) continue; // the IPv4 and IPv6 bindings of one port
+      seen.add(label);
+      ports.push({ ip: b.HostIp ?? "", host: b.HostPort, label, tcp, tls: cport === "443" || cport === "8443" });
+    }
+  }
+  return {
+    state: j.State?.Status ?? "unknown",
+    health: j.State?.Health?.Status ?? null,
+    startedAt: j.State?.StartedAt ?? null,
+    exitCode: j.State?.ExitCode ?? null,
+    restarts: j.RestartCount ?? 0,
+    image: j.Config?.Image ?? "",
+    project: labels["com.docker.compose.project"] ?? null,
+    service: labels["com.docker.compose.service"] ?? null,
+    ports,
+  };
+}
+
+// Bar heights, 0..1, against `max` or the highest sample if that's higher
+// (CPU goes past 100 % with several cores).
+export function sparkBars(samples, key, max) {
+  const top = Math.max(max, ...samples.map((s) => s[key] ?? 0));
+  return samples.map((s) => (top > 0 ? (s[key] ?? 0) / top : 0));
+}
+
+// 220200960 → "220 MB"
+function bytes(n) {
+  const units = ["B", "kB", "MB", "GB", "TB"];
+  let i = 0;
+  while (n >= 1000 && i < units.length - 1) { n /= 1000; i++; }
+  return `${n >= 10 || i === 0 ? Math.round(n) : n.toFixed(1)} ${units[i]}`;
+}
+
+// ms → "45 s", "5 min", "3 h", "2 days"
+function age(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.round(s / 60)} min`;
+  if (s < 86400) return `${Math.round(s / 3600)} h`;
+  const d = Math.round(s / 86400);
+  return d === 1 ? "1 day" : `${d} days`;
+}
+
+function statusText(info) {
+  if (info.state === "running") {
+    const up = info.startedAt ? `Up ${age(Date.now() - Date.parse(info.startedAt))}` : "Up";
+    return info.health ? `${up} (${info.health})` : up;
+  }
+  if (info.state === "exited") return `Exited (${info.exitCode})`;
+  return info.state[0].toUpperCase() + info.state.slice(1);
+}
+
+function infoColor(info) {
+  if (info.state === "running" && info.health === "unhealthy") return "blocked";
+  if (info.state === "running" && info.health === "starting") return "working";
+  return STATE_COLOR[info.state] ?? "unknown";
+}
+
+export class Dashboard extends View {
+  init(props, cx) {
+    this.name = props.dashboard;
+    this.tab = props.tab ?? "logs";
+    this.overlay = props.overlay ?? null;
+    this.samples = loadJSON(`corral.samples.${this.name}`, []);
+    this.latest = null;
+    this.info = null;
+    this.missing = false;
+    this.busy = null;
+    this.host = null;
+    this.polls = 0;
+    if (checking()) return;
+    cx.timer.every(STATS_MS, (cx) => this.poll(cx));
+    cx.timer.every(BEAT_MS, () => { beat(this.name); });
+    beat(this.name);
+    this.refreshInspect(cx);
+    this.poll(cx);
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("docker", ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], { timeout: 5000 });
+        this.host = r.code === 0 ? remoteHost(r.stdout.trim()) : null;
+      } catch {
+        this.host = null;
+      }
+      cx.notify();
+    });
+  }
+
+  poll(cx) {
+    const again = ++this.polls % INSPECT_EVERY === 0;
+    cx.spawn(async (cx) => {
+      let ok = false;
+      try {
+        const r = await exec("docker", ["stats", "--no-stream", "--format", "{{json .}}", this.name], { timeout: 10000 });
+        const line = r.code === 0 ? r.stdout.trim().split("\n")[0] : "";
+        if (line) {
+          const s = parseStats(line);
+          this.latest = s;
+          this.samples = [...this.samples, { t: Date.now(), cpu: s.cpu, mem: s.mem, limit: s.limit }].slice(-SAMPLES);
+          localStorage.setItem(`corral.samples.${this.name}`, JSON.stringify(this.samples));
+          ok = true;
+        }
+      } catch {
+        // shown through inspect below
+      }
+      if (!ok || again || this.missing) this.refreshInspect(cx);
+      cx.notify();
+    });
+  }
+
+  refreshInspect(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("docker", ["inspect", this.name], { timeout: 10000 });
+        const j = r.code === 0 ? JSON.parse(r.stdout)[0] : null;
+        this.info = j ? parseInspect(j) : null;
+      } catch {
+        this.info = null;
+      }
+      this.missing = !this.info;
+      cx.notify();
+    });
+  }
+
+  act(verb, cx) {
+    this.busy = verb;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let r = null;
+      let err = null;
+      try {
+        r = await exec("docker", [verb, this.name], { timeout: 60000 });
+      } catch (e) {
+        err = e;
+      }
+      if (err || r.code !== 0) {
+        notify({ title: `Couldn't ${verb} ${this.name}`, body: errText(r, err), level: "error" });
+      }
+      this.busy = null;
+      this.refreshInspect(cx);
+      cx.notify();
+    });
+  }
+
+  switchTab(tab, cx) {
+    if (tab === this.tab) return;
+    cx.spawn(async () => { await openDashboard(this.name, tab); });
+  }
+
+  // Herdr calls this on every tab switch too (the header is rebuilt), so it
+  // must not stop anything: closing is the ✕ button's job, or the heartbeat's.
+  async close(_cx) {}
+
+  // A control: its press doesn't drag the window.
+  control(t, id, label, tip, onClick, color) {
+    return div().id(id).flex_none().px(6).py(1).rounded(4).text_size(11.5).text_color(color ?? t.muted)
+      .cursor_pointer().hover((s) => s.bg(t.hover).text_color(color ?? t.foreground))
+      .tooltip(tip)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); })
+      .child(label);
+  }
+
+  chart(t, title, bars, value, color) {
+    return v_flex().flex_1().min_w(0).gap(3)
+      .child(h_flex().gap(6).text_size(11)
+        .child(div().flex_none().text_color(t.dim).child(title))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(value)))
+      .child(h_flex().h(28).gap(1).items_end().overflow_hidden()
+        .children(bars.map((b) => div().flex_none().w(3).h(Math.max(1, Math.round(b * 28))).rounded(1).bg(t[color]))));
+  }
+
+  render(_cx) {
+    const t = theme();
+    const info = this.info;
+    const s = this.latest;
+    const memMax = s?.limit || this.samples.at(-1)?.limit || 0;
+    const running = info?.state === "running";
+    const busy = this.busy;
+    const label = info?.service ?? this.name;
+    const sub = [info?.project, info?.image].filter(Boolean).join(" · ");
+
+    const actions = h_flex().flex_none().gap(2).items_center()
+      .when(Boolean(busy), (el) => el.child(div().text_size(11).text_color(t.working).child(`${busy}…`)))
+      .when(!busy && Boolean(info) && !running, (el) => el.child(this.control(t, "dash-start", "▶ start", "docker start", (cx) => this.act("start", cx), t.done)))
+      .when(!busy && running, (el) => el
+        .child(this.control(t, "dash-restart", "↻ restart", "docker restart", (cx) => this.act("restart", cx)))
+        .child(this.control(t, "dash-stop", "■ stop", "docker stop", (cx) => this.act("stop", cx))))
+      .child(this.control(t, "dash-close", "✕", "Close (ends its logs and shell)", (cx) => {
+        cx.spawn(async () => { await closeDashboard(this.name, this.overlay); });
+      }));
+
+    const title = h_flex().gap(8).items_center()
+      .child(div().flex_none().size(8).rounded(4).bg(t[info ? infoColor(info) : "unknown"]))
+      .child(div().flex_none().font_semibold().text_size(13).child(label))
+      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(sub))
+      .child(div().flex_none().text_size(11).text_color(this.missing ? t.blocked : t.muted)
+        .child(this.missing ? "not found, waiting" : info ? statusText(info) : "…"))
+      .child(actions);
+
+    const charts = h_flex().gap(16)
+      .child(this.chart(t, "CPU", sparkBars(this.samples, "cpu", 100), s ? `${Math.round(s.cpu)} %` : "–", "working"))
+      .child(this.chart(t, "MEM", sparkBars(this.samples, "mem", memMax), s ? `${bytes(s.mem)} / ${bytes(s.limit)}` : "–", "done"));
+
+    const facts = h_flex().gap(10).text_size(11).text_color(t.dim)
+      .children((info?.ports ?? []).map((p) => {
+        const el = div().id(`dash-port-${p.label}`).flex_none().text_color(t.muted).child(p.label);
+        const url = p.tcp ? portUrl(p, this.host) : null;
+        if (!url) return el;
+        return el.cursor_pointer().hover((x) => x.text_color(t.foreground).underline()).tooltip(`Open ${url}`)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => { cx.stop_propagation(); cx.open_url(url); });
+      }))
+      .when(Boolean(info), (el) => el.child(div().flex_none().child(`restarts ${info.restarts}`)))
+      .when(Boolean(s), (el) => el
+        .child(div().flex_none().child(`net ${s.net}`))
+        .child(div().flex_none().child(`block ${s.block}`))
+        .child(div().flex_none().child(`pids ${s.pids}`)));
+
+    const tabs = h_flex().gap(2)
+      .children(TABS.map((tab) => {
+        const on = tab === this.tab;
+        return div().id(`dash-tab-${tab}`).flex_none().px(8).py(2).rounded(4).text_size(11.5)
+          .text_color(on ? t.foreground : t.muted)
+          .when(on, (el) => el.bg(t.hover))
+          .cursor_pointer().hover((x) => x.bg(t.hover).text_color(t.foreground))
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => { cx.stop_propagation(); this.switchTab(tab, cx); })
+          .child(TAB_LABEL[tab]);
+      }));
+
+    return v_flex().size_full().px(12).pt(10).pb(6).gap(8).bg(t.chrome).text_color(t.foreground)
+      .border_b(1).border_color(t.border)
+      .child(title)
+      .child(charts)
+      .child(facts)
+      .child(tabs);
+  }
 }

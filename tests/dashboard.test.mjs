@@ -84,3 +84,202 @@ test("closing removes the heartbeat, kills only this container's terminals, clos
   assert.ok(state.execs.some((e) => e[0] === "rm" && e.at(-1) === heartbeatPath("shop-api-1")));
   assert.deepEqual(state.closed, ["o1"]);
 });
+
+// ---- The header ----
+
+const { parseStats, parseSize, parseInspect, sparkBars } = await loadModule("dashboard.js");
+import { makeDashboard } from "./helpers.mjs";
+
+function inspectJson({ status = "running", health = null, restarts = 0, startedAt = new Date(Date.now() - 3 * 3600e3).toISOString(), exitCode = 0, ports = {}, labels = {} } = {}) {
+  return JSON.stringify([{
+    Name: "/shop-api-1",
+    RestartCount: restarts,
+    State: { Status: status, Running: status === "running", StartedAt: startedAt, FinishedAt: "2026-12-14T01:00:00Z", ExitCode: exitCode, ...(health ? { Health: { Status: health } } : {}) },
+    Config: { Image: "shop/api:1.2", Labels: labels },
+    NetworkSettings: { Ports: ports },
+  }]);
+}
+
+const STATS = (cpu = "12.34%", mem = "210MiB / 512MiB") =>
+  JSON.stringify({ CPUPerc: cpu, MemUsage: mem, NetIO: "1.2MB / 80kB", BlockIO: "0B / 4.1MB", PIDs: "7" });
+
+// Docker answers: inspect with `info` (or fails when null), stats with `stats`.
+function fakeDocker({ info = inspectJson(), stats = STATS() } = {}) {
+  state.exec = (cmd, args) => {
+    if (cmd !== "docker") return { code: 0, stdout: "", stderr: "" };
+    if (args[0] === "inspect") return info === null ? { code: 1, stdout: "[]", stderr: "Error: No such object: shop-api-1" } : { code: 0, stdout: info, stderr: "" };
+    if (args[0] === "stats") return info === null ? { code: 1, stdout: "", stderr: "No such container" } : { code: 0, stdout: stats, stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+}
+
+test("parses docker stats and sizes", () => {
+  const s = parseStats(STATS());
+  assert.equal(s.cpu, 12.34);
+  assert.equal(s.mem, 210 * 2 ** 20);
+  assert.equal(s.limit, 512 * 2 ** 20);
+  assert.equal(s.net, "1.2MB / 80kB");
+  assert.equal(s.block, "0B / 4.1MB");
+  assert.equal(s.pids, "7");
+  assert.equal(parseSize("1.5kB"), 1500);
+  assert.equal(parseSize("2GiB"), 2 * 2 ** 30);
+  assert.equal(parseSize("0B"), 0);
+});
+
+test("parses inspect: restarts, health, ports, compose labels", () => {
+  const i = parseInspect(JSON.parse(inspectJson({
+    restarts: 2, health: "unhealthy",
+    ports: { "443/tcp": [{ HostIp: "0.0.0.0", HostPort: "8443" }, { HostIp: "::", HostPort: "8443" }], "53/udp": [{ HostIp: "127.0.0.1", HostPort: "5353" }], "9000/tcp": null },
+    labels: { "com.docker.compose.project": "shop", "com.docker.compose.service": "api" },
+  }))[0]);
+  assert.equal(i.state, "running");
+  assert.equal(i.health, "unhealthy");
+  assert.equal(i.restarts, 2);
+  assert.equal(i.image, "shop/api:1.2");
+  assert.equal(i.project, "shop");
+  assert.equal(i.service, "api");
+  assert.deepEqual(i.ports, [
+    { ip: "0.0.0.0", host: "8443", label: "8443→443", tcp: true, tls: true },
+    { ip: "127.0.0.1", host: "5353", label: "5353→53/udp", tcp: false, tls: false },
+  ]);
+});
+
+test("sparklines scale CPU past 100 % and memory to the limit", () => {
+  assert.deepEqual(sparkBars([{ cpu: 50 }, { cpu: 200 }], "cpu", 100), [0.25, 1]);
+  assert.deepEqual(sparkBars([{ cpu: 50 }], "cpu", 100), [0.5]);
+  assert.deepEqual(sparkBars([{ mem: 256 }, { mem: 512 }], "mem", 1024), [0.25, 0.5]);
+});
+
+test("samples survive the header being rebuilt, and 60 are kept", async () => {
+  const a = await makeDashboard({ dashboard: "shop-api-1", tab: "logs" });
+  fakeDocker();
+  a.view.poll(a.cx);
+  a.view.poll(a.cx);
+  await a.settle();
+  assert.equal(a.view.samples.length, 2);
+  const b = await makeDashboard({ dashboard: "shop-api-1", tab: "shell" }, { keep: true });
+  assert.equal(b.view.samples.length, 2, "a rebuilt header keeps the history");
+  for (let i = 0; i < 65; i++) b.view.poll(b.cx);
+  await b.settle();
+  assert.equal(b.view.samples.length, 60);
+  const other = await makeDashboard({ dashboard: "shop-web-1", tab: "logs" }, { keep: true });
+  assert.equal(other.view.samples.length, 0, "history is per container");
+});
+
+test("a live header polls stats and beats the heartbeat on its timers", async () => {
+  const t = await makeDashboard({ dashboard: "shop-api-1", tab: "logs" }, { live: true });
+  fakeDocker();
+  await t.settle();
+  t.tick();
+  await t.settle();
+  assert.ok(state.execs.some((e) => e[1] === "stats" && e.at(-1) === "shop-api-1"));
+  assert.ok(state.execs.some((e) => e[0] === "touch"));
+  assert.ok(t.view.info, "inspected on start");
+});
+
+test("the header shows the container at a glance", async () => {
+  const t = await makeDashboard({ dashboard: "shop-api-1", tab: "logs" });
+  fakeDocker({ info: inspectJson({ restarts: 2, ports: { "80/tcp": [{ HostIp: "0.0.0.0", HostPort: "8080" }] }, labels: { "com.docker.compose.project": "shop", "com.docker.compose.service": "api" } }) });
+  t.view.refreshInspect(t.cx);
+  t.view.poll(t.cx);
+  await t.settle();
+  const { texts, els } = t.render();
+  const all = texts.join("\n");
+  assert.match(all, /^api$/m);
+  assert.match(all, /shop · shop\/api:1\.2/);
+  assert.match(all, /Up 3 h/);
+  assert.match(all, /12 %/);
+  assert.match(all, /220 MB \/ 537 MB/);
+  assert.match(all, /restarts 2/);
+  assert.ok(els.has("dash-port-8080→80"));
+  t.click("dash-port-8080→80");
+  assert.deepEqual(t.cx.opened, ["http://localhost:8080"]);
+  for (const tab of ["logs", "shell", "top", "inspect"]) assert.ok(els.has(`dash-tab-${tab}`), tab);
+});
+
+test("a stopped container offers start; a running one stop and restart", async () => {
+  const t = await makeDashboard({ dashboard: "shop-api-1", tab: "logs" });
+  fakeDocker({ info: inspectJson({ status: "exited", exitCode: 137 }) });
+  t.view.refreshInspect(t.cx);
+  await t.settle();
+  let { texts, els } = t.render();
+  assert.ok(els.has("dash-start"));
+  assert.ok(!els.has("dash-stop"));
+  assert.match(texts.join("\n"), /Exited \(137\)/);
+  fakeDocker();
+  t.view.refreshInspect(t.cx);
+  await t.settle();
+  ({ els } = t.render());
+  assert.ok(els.has("dash-stop") && els.has("dash-restart"));
+  assert.ok(!els.has("dash-start"));
+});
+
+test("start runs docker start by name and inspects again", async () => {
+  const t = await makeDashboard({ dashboard: "shop-api-1", tab: "logs" });
+  fakeDocker({ info: inspectJson({ status: "exited" }) });
+  t.view.refreshInspect(t.cx);
+  await t.settle();
+  t.render();
+  state.execs.length = 0;
+  t.click("dash-start");
+  await t.settle();
+  assert.deepEqual(state.execs[0], ["docker", "start", "shop-api-1"]);
+  assert.ok(state.execs.slice(1).some((e) => e[1] === "inspect"));
+  assert.ok(t.cx.stopped > 0, "the press doesn't drag the window");
+});
+
+test("a failed action notifies", async () => {
+  const t = await makeDashboard({ dashboard: "shop-api-1", tab: "logs" });
+  fakeDocker();
+  t.view.refreshInspect(t.cx);
+  await t.settle();
+  t.render();
+  const base = state.exec;
+  state.exec = (cmd, args) => (args[0] === "restart" ? { code: 1, stdout: "", stderr: "daemon down" } : base(cmd, args));
+  t.click("dash-restart");
+  await t.settle();
+  assert.equal(state.notes.at(-1).level, "error");
+  assert.equal(state.notes.at(-1).body, "daemon down");
+});
+
+test("a missing container shows 'not found, waiting', then recovers", async () => {
+  const t = await makeDashboard({ dashboard: "shop-api-1", tab: "logs" });
+  fakeDocker({ info: null });
+  t.view.refreshInspect(t.cx);
+  t.view.poll(t.cx);
+  await t.settle();
+  assert.match(t.render().texts.join("\n"), /not found, waiting/);
+  fakeDocker();
+  t.view.poll(t.cx); // stats work again, so inspect runs again
+  await t.settle();
+  t.view.refreshInspect(t.cx);
+  await t.settle();
+  assert.doesNotMatch(t.render().texts.join("\n"), /not found/);
+  assert.ok(t.view.info);
+});
+
+test("tabs swap the terminal, and ✕ closes everything", async () => {
+  const t = await makeDashboard({ dashboard: "shop-api-1", tab: "logs", overlay: "o7" });
+  fakeDocker();
+  fakeHc({ address: "t31", live: [] });
+  t.render();
+  t.click("dash-tab-shell");
+  await t.settle();
+  assert.ok(state.hcs.some((a) => a[0] === "run" && a.includes(termName("shop-api-1", "shell"))));
+  assert.equal(state.overlays.at(-1).key, "corral:shop-api-1");
+  assert.equal(state.overlays.at(-1).layout.children[0].content.props.tab, "shell");
+  fakeHc({ live: [{ address: "t30", name: termName("shop-api-1", "logs"), state: "live" }] });
+  t.click("dash-close");
+  await t.settle();
+  assert.deepEqual(state.hcs.filter((a) => a[0] === "kill").map((a) => a[1]), ["t30"]);
+  assert.deepEqual(state.closed, ["o7"]);
+});
+
+test("Herdr's close hook (every tab switch) kills nothing", async () => {
+  const t = await makeDashboard({ dashboard: "shop-api-1", tab: "logs", overlay: "o7" });
+  fakeHc({ live: [{ address: "t30", name: termName("shop-api-1", "logs"), state: "live" }] });
+  await t.view.close?.(t.cx);
+  await t.settle();
+  assert.ok(!state.hcs.some((a) => a[0] === "kill"));
+  assert.ok(!state.execs.some((e) => e[0] === "rm"));
+});

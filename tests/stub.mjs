@@ -16,6 +16,7 @@ export const state = {
   hc: () => ({ code: 0, stdout: "", stderr: "" }),
   overlays: [], // openOverlay() specs
   closed: [], // closeOverlay() ids
+  checking: true,
 };
 
 export function reset() {
@@ -31,6 +32,7 @@ export function reset() {
   state.hc = () => ({ code: 0, stdout: "", stderr: "" });
   state.overlays.length = 0;
   state.closed.length = 0;
+  state.checking = true;
 }
 
 function element() {
@@ -90,7 +92,7 @@ export const run = (name, args) => { state.runs.push({ name, args }); return nul
 export const notify = (n) => { state.notes.push(n); return String(state.notes.length); };
 export const window = () => null;
 // true keeps init from starting timers, polls and the nextCommand loop.
-export const checking = () => true;
+export const checking = () => state.checking;
 export const readTextFile = async (path) => (state.files.has(path) ? "x" : null);
 export const nextCommand = () => new Promise(() => {});
 
