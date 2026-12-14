@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { loadModule, state } from "./helpers.mjs";
 import { reset } from "./stub.mjs";
 
-const { openDashboard, closeDashboard, termName, heartbeatPath, dashboardSpec } = await loadModule("dashboard.js");
+const { openDashboard, closeDashboard, termName, heartbeatPath, dashboardSpec, tabFile } = await loadModule("dashboard.js");
 
 // A fake hc: `ls` lists `live`, `run` answers with `address` (or fails).
 function fakeHc({ live = [], address = "t30", fail = null } = {}) {
@@ -16,13 +16,16 @@ function fakeHc({ live = [], address = "t30", fail = null } = {}) {
   };
 }
 
-test("opening starts the logs terminal and a window keyed by name", async () => {
+const wroteTab = (name) => state.execs.filter((e) => e[0] === "sh" && e.at(-1) === tabFile(name)).map((e) => e.at(-2));
+
+test("opening starts the view terminal on Logs, and a window keyed by name", async () => {
   reset();
   fakeHc();
   assert.equal(await openDashboard("shop-api-1"), "o1");
   const run = state.hcs.find((a) => a[0] === "run");
-  assert.deepEqual(run.slice(0, 7), ["run", "--bg", "--json", "--no-parent", "--rm", "--name", termName("shop-api-1", "logs")]);
-  assert.deepEqual(run.slice(-2), [heartbeatPath("shop-api-1"), "shop-api-1"]);
+  assert.deepEqual(run.slice(0, 7), ["run", "--bg", "--json", "--no-parent", "--rm", "--name", termName("shop-api-1", "view")]);
+  assert.deepEqual(run.slice(-3), [heartbeatPath("shop-api-1"), "shop-api-1", tabFile("shop-api-1")]);
+  assert.deepEqual(wroteTab("shop-api-1"), ["logs"], "the view terminal reads its tab from a file");
   const spec = state.overlays[0];
   assert.equal(spec.kind, "window");
   assert.equal(spec.key, "corral:shop-api-1");
@@ -36,19 +39,23 @@ test("opening starts the logs terminal and a window keyed by name", async () => 
 test("reopening reuses a live terminal instead of starting another", async () => {
   reset();
   fakeHc({ live: [
-    { address: "t29", name: termName("shop-api-1", "logs"), state: "finished" },
-    { address: "t30", name: termName("shop-api-1", "logs"), state: "live" },
+    { address: "t29", name: termName("shop-api-1", "view"), state: "finished" },
+    { address: "t30", name: termName("shop-api-1", "view"), state: "live" },
   ] });
-  await openDashboard("shop-api-1");
+  await openDashboard("shop-api-1", "inspect");
+  assert.deepEqual(wroteTab("shop-api-1"), ["inspect"]);
   assert.ok(!state.hcs.some((a) => a[0] === "run"), "no second terminal");
   assert.deepEqual(state.overlays[0].layout.children[1].content, { terminal: "t30" });
 });
 
-test("another tab starts that tab's terminal in the same window", async () => {
+test("Shell has a terminal of its own, in the same window", async () => {
   reset();
   fakeHc({ address: "t31" });
   await openDashboard("shop-api-1", "shell");
-  assert.ok(state.hcs.some((a) => a[0] === "run" && a.includes(termName("shop-api-1", "shell"))));
+  const run = state.hcs.find((a) => a[0] === "run");
+  assert.ok(run.includes(termName("shop-api-1", "shell")));
+  assert.equal(run.at(-1), "shop-api-1", "no tab file for the shell");
+  assert.deepEqual(wroteTab("shop-api-1"), []);
   assert.equal(state.overlays[0].key, "corral:shop-api-1");
   assert.equal(state.overlays[0].layout.children[0].content.props.tab, "shell");
 });
@@ -166,7 +173,7 @@ test("each chart says what its top is", async () => {
 
 test("a tab whose script changed (a mod update) gets a new terminal, and the old one ends", async () => {
   reset();
-  const name = termName("shop-api-1", "top");
+  const name = termName("shop-api-1", "view");
   const old = name.replace(/-[0-9a-f]{4}$/, "-0000");
   const unversioned = name.replace(/-[0-9a-f]{4}$/, "");
   state.hc = (args) => {
@@ -574,4 +581,52 @@ test("a stopped container's zero stats don't overwrite the charts", async () => 
   const all = t.render().texts.join("\n");
   assert.doesNotMatch(all, /0 B \/ 0 B/);
   assert.match(all, /MEM/);
+});
+
+test("the view terminal ends the per-tab terminals of before", async () => {
+  reset();
+  const hash = termName("shop-api-1", "logs").split("-")[1];
+  fakeHc({ address: "t50", live: [
+    { address: "t41", name: `corral-${hash}-logs-abcd`, state: "live" },
+    { address: "t42", name: `corral-${hash}-top-1234`, state: "live" },
+    { address: "t43", name: termName("shop-api-1", "shell"), state: "live" },
+  ] });
+  await openDashboard("shop-api-1");
+  assert.deepEqual(state.hcs.filter((a) => a[0] === "kill").map((a) => a[1]).sort(), ["t41", "t42"], "not the shell");
+});
+
+test("switching between view tabs rewrites the tab file and doesn't reopen the window", async () => {
+  const t = await makeDashboard({ dashboard: "flip-api-1", tab: "logs", overlay: "o7" });
+  fakeDocker();
+  fakeHc({ address: "t60", live: [] });
+  t.render();
+  t.click("dash-tab-top");
+  await t.settle();
+  assert.equal(state.overlays.length, 0, "no window rebuilt");
+  assert.deepEqual(wroteTab("flip-api-1"), ["top"]);
+  assert.equal(t.view.tab, "top");
+  t.click("dash-tab-history");
+  await t.settle();
+  assert.deepEqual(wroteTab("flip-api-1"), ["top", "history"]);
+  assert.equal(state.overlays.length, 0);
+});
+
+test("switching to or from Shell swaps the window's terminal", async () => {
+  const t = await makeDashboard({ dashboard: "flip-api-2", tab: "top", overlay: "o7" });
+  fakeDocker();
+  fakeHc({ address: "t61", live: [] });
+  t.render();
+  t.click("dash-tab-shell");
+  await t.settle();
+  assert.equal(state.overlays.at(-1).layout.children[0].content.props.tab, "shell");
+  assert.ok(state.hcs.some((a) => a[0] === "run" && a.includes(termName("flip-api-2", "shell"))));
+  const s = await makeDashboard({ dashboard: "flip-api-2", tab: "shell", overlay: "o8" });
+  fakeDocker();
+  fakeHc({ address: "t62", live: [] });
+  s.render();
+  s.click("dash-tab-errors");
+  await s.settle();
+  assert.equal(state.overlays.at(-1).layout.children[0].content.props.tab, "errors");
+  assert.ok(state.hcs.some((a) => a[0] === "run" && a.includes(termName("flip-api-2", "view"))));
+  assert.deepEqual(wroteTab("flip-api-2"), ["errors"]);
 });

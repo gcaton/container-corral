@@ -50,7 +50,13 @@ mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }
 alive() { m=$(mtime "$hb") && [ $(( $(date +%s) - m )) -lt "$stale" ]; }
 # Stale twice in a row, not once: after a laptop sleep the file is old until
 # the header's next beat, which comes within a tick.
-( while sleep "$tick"; do alive || { sleep "$tick"; alive; } || kill -TERM 0; done ) &
+# It catches TERM (a tab switch in the view terminal sends it to the group)
+# and ends everything with TERM, then KILL for what catches TERM.
+( trap : TERM
+  while :; do
+    sleep "$tick" || :
+    alive || { sleep "$tick"; alive; } || { kill -TERM 0; sleep 1; kill -KILL 0; }
+  done ) &
 # Ctrl-C stops what the tab runs (it gets the default), not the tab itself.
 trap : INT
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = true ]; }
@@ -338,8 +344,50 @@ done
 `,
 };
 
+// Every tab but Shell runs in one "view" terminal per window, which runs the
+// tab its tab file names and switches when the file changes: Herdr can only
+// swap a window's terminal by rebuilding the window, which flashes. Shell
+// keeps a terminal of its own, so a session survives a look at other tabs.
+export const VIEW_TABS = TABS.filter((t) => t !== "shell");
+export const termKind = (tab) => (tab === "shell" ? "shell" : "view");
+
+// Run as `sh -c <script> sh <heartbeat file> <container name> <tab file>`.
+// A switch sends TERM to the whole group: the tab's subshell and what it runs
+// end (default action); this shell and both watchers catch it.
+const VIEW = `tf=$3
+trap : TERM
+( trap : TERM
+  last=$(cat "$tf" 2>/dev/null)
+  while :; do
+    sleep "\${CORRAL_SWITCH:-0.2}" || :
+    cur=$(cat "$tf" 2>/dev/null)
+    if [ "$cur" != "$last" ]; then last=$cur; kill -TERM 0; fi
+  done ) &
+while :; do
+  t=$(cat "$tf" 2>/dev/null)
+  case "$t" in ${VIEW_TABS.join("|")}) ;; *) t=logs ;; esac
+  stty sane 2>/dev/null
+  printf '\\033[0m\\033[?25h\\033[H\\033[2J\\033[3J'
+  ( trap : INT; trap - TERM; tab_$t )
+done
+`;
+
 export function wrapperScript(tab) {
+  if (tab === "view") return PRELUDE + VIEW_TABS.map((t) => `tab_${t}() {\n${BODY[t]}}\n`).join("") + VIEW;
   return PRELUDE + BODY[tab];
+}
+
+export function tabFile(name) {
+  return `${appHome()}/cache/container-corral/${hashName(name)}.tab`;
+}
+
+// Points the view terminal at a tab.
+async function setTab(name, tab) {
+  try {
+    await exec("sh", ["-c", 'printf %s "$1" > "$2"', "sh", tab, tabFile(name)]);
+  } catch {
+    // the view stays on its tab
+  }
 }
 
 // Terminals Herdr still runs, or [] when hc can't say.
@@ -358,21 +406,25 @@ async function liveTerminals() {
 // Opens already under way are shared (a double-click, a tab clicked twice):
 // hc refuses a second terminal with the same name.
 const starting = new Map();
-export function ensureTerminal(name, tab) {
-  const want = termName(name, tab);
+// kind: "view" or "shell"; label names the tab in an error.
+export function ensureTerminal(name, kind, label = TAB_LABEL[kind] ?? kind) {
+  const want = termName(name, kind);
   if (!starting.has(want)) {
-    starting.set(want, startTerminal(name, tab, want).finally(() => starting.delete(want)));
+    starting.set(want, startTerminal(name, kind, want, label).finally(() => starting.delete(want)));
   }
   return starting.get(want);
 }
 
-async function startTerminal(name, tab, want) {
+async function startTerminal(name, kind, want, label) {
   const live = await liveTerminals();
-  // This tab's terminals from an older version of the mod.
-  const family = `corral-${hashName(name)}-${tab}-`;
+  // This kind's terminals from an older version of the mod, and for the view
+  // the per-tab terminals the view replaced (also the unversioned names the
+  // first release used).
+  const base = `corral-${hashName(name)}-`;
+  const kinds = kind === "view" ? ["view", ...VIEW_TABS] : [kind];
+  const older = (n) => kinds.some((k) => n.startsWith(`${base}${k}-`) || n === `${base}${k}`);
   for (const t of live) {
-    // (also the unversioned names the first release used)
-    if ((t.name?.startsWith(family) || t.name === family.slice(0, -1)) && t.name !== want) {
+    if (t.name && older(t.name) && t.name !== want) {
       try { await hc(["kill", t.address]); } catch { /* ends with its heartbeat */ }
     }
   }
@@ -382,7 +434,7 @@ async function startTerminal(name, tab, want) {
   let err = null;
   try {
     r = await hc(["run", "--bg", "--json", "--no-parent", "--rm", "--name", want, "--",
-      "sh", "-c", wrapperScript(tab), "sh", heartbeatPath(name), name]);
+      "sh", "-c", wrapperScript(kind), "sh", heartbeatPath(name), name, ...(kind === "view" ? [tabFile(name)] : [])]);
     if (r.code === 0) return JSON.parse(r.stdout).address;
     // Another copy of the mod may have started it meanwhile.
     const raced = (await liveTerminals()).find((t) => t.name === want);
@@ -390,7 +442,7 @@ async function startTerminal(name, tab, want) {
   } catch (e) {
     err = e;
   }
-  notify({ title: `Couldn't open ${TAB_LABEL[tab]}`, body: errText(r, err), level: "error" });
+  notify({ title: `Couldn't open ${label}`, body: errText(r, err), level: "error" });
   return null;
 }
 
@@ -441,7 +493,9 @@ export function dashboardSpec(name, tab, address) {
 // Opens (or switches) this container's window to a tab; its overlay id, or null.
 export async function openDashboard(name, tab = "logs") {
   await beat(name); // before the wrapper's first check
-  const address = await ensureTerminal(name, tab);
+  const kind = termKind(tab);
+  if (kind === "view") await setTab(name, tab);
+  const address = await ensureTerminal(name, kind, TAB_LABEL[tab]);
   if (!address) return null;
   return openOverlay(dashboardSpec(name, tab, address));
 }
@@ -807,8 +861,16 @@ export class Dashboard extends View {
     cx.spawn(async () => { await openDashboard(this.name, this.tab); });
   }
 
+  // Between view tabs only the tab file changes (no window rebuild, no flash);
+  // to or from Shell the window's terminal is swapped.
   switchTab(tab, cx) {
     if (tab === this.tab) return;
+    if (termKind(tab) === "view" && termKind(this.tab) === "view") {
+      this.tab = tab;
+      cx.notify();
+      cx.spawn(async () => { await setTab(this.name, tab); });
+      return;
+    }
     cx.spawn(async () => { await openDashboard(this.name, tab); });
   }
 

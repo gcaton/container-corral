@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadModule } from "./helpers.mjs";
 
-const { termName, hashName, heartbeatPath, wrapperScript } = await loadModule("dashboard.js");
+const { termName, hashName, heartbeatPath, wrapperScript, tabFile } = await loadModule("dashboard.js");
 
 // A fake docker. $FAKE_STATE (a file) holds "running", "stopped" or "missing".
 // `logs` prints a marker line with its arguments; `top` prints a process line.
@@ -442,4 +442,65 @@ test("ctrl-c in Errors stops the pipe, not the tab, and it follows again", async
   stop(run);
   assert.equal(ended, false, "ctrl-c ended the wrapper");
   assert.ok(readFileSync(calls, "utf8").split("\n").filter((l) => l.startsWith("LOGS")).length >= 2, "follows again");
+});
+
+// The view terminal: one per window, running whichever tab its tab file names.
+function startView(s, tab, env = {}) {
+  const tf = join(s.dir, "tab");
+  writeFileSync(tf, tab);
+  const child = spawn("sh", ["-c", wrapperScript("view"), "sh", s.hb, "shop-api-1", tf], {
+    env: { ...process.env, PATH: `${s.bin}:${process.env.PATH}`, FAKE_STATE: s.stateFile, CORRAL_STALE: "2", CORRAL_TICK: "0.2", PAGER: "cat", ...env },
+    detached: true,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const run = { child, out: "", tf };
+  child.stdout.on("data", (d) => (run.out += d));
+  child.stderr.on("data", (d) => (run.out += d));
+  run.exited = new Promise((r) => child.on("exit", () => r(true)));
+  return run;
+}
+
+test("the view terminal switches tabs when its tab file changes, ending what ran", async () => {
+  const s = setup("running");
+  writeFileSync(s.hb, "");
+  const touch = fresh(s.hb);
+  const calls = file(s, "calls", "");
+  const run = startView(s, "logs", { FAKE_CALLS: calls, FAKE_EVENTS: file(s, "events", "") });
+  await sleep(500);
+  assert.match(run.out, /LOGS logs -f --tail 300 shop-api-1/, "starts on its file's tab");
+  writeFileSync(run.tf, "history");
+  await sleep(700);
+  assert.match(plain(run.out), /no events for it/, "switched to History");
+  assert.match(run.out, /\x1b\[3J/, "with a clean screen");
+  writeFileSync(run.tf, "top");
+  await sleep(700);
+  const ended = await within(run.exited, 10);
+  clearInterval(touch);
+  stop(run);
+  assert.equal(ended, false, "switching never ends the terminal");
+  assert.match(plain(run.out), /processes, busiest first/, "and on to Processes");
+});
+
+test("the view terminal still ends once the heartbeat goes stale", async () => {
+  const s = setup("running");
+  writeFileSync(s.hb, "");
+  const run = startView(s, "logs");
+  const ended = await within(run.exited, 8000);
+  stop(run);
+  assert.equal(ended, true);
+});
+
+test("an unknown tab in the file shows Logs", async () => {
+  const s = setup("running");
+  writeFileSync(s.hb, "");
+  const touch = fresh(s.hb);
+  const run = startView(s, "bogus");
+  await sleep(500);
+  clearInterval(touch);
+  stop(run);
+  assert.match(run.out, /LOGS logs -f --tail 300 shop-api-1/);
+});
+
+test("the tab file lives beside the heartbeat", () => {
+  assert.equal(tabFile("x"), `/app/cache/container-corral/${hashName("x")}.tab`);
 });
