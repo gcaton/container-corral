@@ -301,3 +301,15 @@ test("a stop made elsewhere shows within three polls, although stats still answe
   await t.settle();
   assert.equal(t.view.info.state, "exited");
 });
+
+test("the header's timed beats never recreate a heartbeat that closing removed", async () => {
+  const t = await makeDashboard({ dashboard: "shop-api-1", tab: "logs" }, { live: true });
+  fakeDocker();
+  await t.settle();
+  state.execs.length = 0;
+  t.tick();
+  await t.settle();
+  const touches = state.execs.filter((e) => e[0] === "touch");
+  assert.ok(touches.length > 0);
+  for (const e of touches) assert.deepEqual(e, ["touch", "-c", heartbeatPath("shop-api-1")]);
+});

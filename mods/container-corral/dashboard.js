@@ -115,9 +115,10 @@ export async function ensureTerminal(name, tab) {
 }
 
 // Marks this container's dashboard as open: its wrappers end once this file
-// is older than 20 s.
+// is older than 20 s. Only opening creates it; the header's timed beats only
+// refresh it, so a beat racing a close can't bring it back.
 const madeDirs = new Set();
-export async function beat(name) {
+export async function beat(name, { create = true } = {}) {
   const file = heartbeatPath(name);
   const dir = file.slice(0, file.lastIndexOf("/"));
   try {
@@ -125,7 +126,7 @@ export async function beat(name) {
       await exec("mkdir", ["-p", dir]);
       madeDirs.add(dir);
     }
-    await exec("touch", [file]);
+    await exec("touch", create ? [file] : ["-c", file]);
   } catch {
     // The wrappers end without a heartbeat; nothing better to do here.
   }
@@ -278,8 +279,8 @@ export class Dashboard extends View {
     this.polls = 0;
     if (checking()) return;
     cx.timer.every(STATS_MS, (cx) => this.poll(cx));
-    cx.timer.every(BEAT_MS, () => { beat(this.name); });
-    beat(this.name);
+    cx.timer.every(BEAT_MS, () => { beat(this.name, { create: false }); });
+    beat(this.name, { create: false });
     this.refreshInspect(cx);
     this.poll(cx);
     cx.spawn(async (cx) => {
