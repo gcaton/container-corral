@@ -66,8 +66,8 @@ function stop(run) {
 
 test("terminal names fit hc's rules and differ per container and tab", () => {
   const n = termName("shop-api-1", "logs");
-  assert.match(n, /^corral-[0-9a-f]{8}-logs$/);
-  assert.ok(n.length <= 32);
+  assert.match(n, /^corral-[0-9a-f]{8}-logs-[0-9a-f]{4}$/, "ends with the script's fingerprint");
+  assert.ok(termName("a-really-long-container-name-that-goes-on-and-on_1", "inspect").length <= 32);
   assert.notEqual(termName("shop-web-1", "logs"), n);
   assert.notEqual(termName("shop-api-1", "shell"), n);
   assert.equal(hashName("shop-api-1"), hashName("shop-api-1"));

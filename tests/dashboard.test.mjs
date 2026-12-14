@@ -87,7 +87,7 @@ test("closing removes the heartbeat, kills only this container's terminals, clos
 
 // ---- The header ----
 
-const { parseStats, parseSize, parseInspect, sparkBars } = await loadModule("dashboard.js");
+const { parseStats, parseSize, parseInspect, sparkBars, chartTop } = await loadModule("dashboard.js");
 import { makeDashboard } from "./helpers.mjs";
 
 function inspectJson({ status = "running", health = null, restarts = 0, startedAt = new Date(Date.now() - 3 * 3600e3).toISOString(), exitCode = 0, ports = {}, labels = {} } = {}) {
@@ -144,11 +144,39 @@ test("parses inspect: restarts, health, ports, compose labels", () => {
   ]);
 });
 
-test("sparklines scale to their own peak, above a floor", () => {
-  assert.deepEqual(sparkBars([{ cpu: 50 }, { cpu: 200 }], "cpu", 5), [0.25, 1], "past 100 % on several cores");
+test("sparklines scale to their peak with headroom, above a floor", () => {
+  assert.equal(chartTop([{ cpu: 50 }, { cpu: 200 }], "cpu", 5), 250, "past 100 % on several cores");
+  assert.deepEqual(sparkBars([{ cpu: 50 }, { cpu: 200 }], "cpu", 5), [0.2, 0.8]);
   assert.deepEqual(sparkBars([{ cpu: 1 }, { cpu: 2 }], "cpu", 5), [0.2, 0.4], "near-idle stays low");
-  assert.deepEqual(sparkBars([{ mem: 256 }, { mem: 512 }], "mem", 0), [0.5, 1], "memory changes show, whatever the limit");
+  assert.deepEqual(sparkBars([{ mem: 20 }, { mem: 20 }], "mem", 0), [0.8, 0.8], "steady memory doesn't fill the chart");
+  assert.deepEqual(sparkBars([{ mem: 256 }, { mem: 512 }], "mem", 0), [0.4, 0.8], "changes show, whatever the limit");
   assert.deepEqual(sparkBars([{ mem: 0 }], "mem", 0), [0]);
+});
+
+test("each chart says what its top is", async () => {
+  const t = await makeDashboard({ dashboard: "scale-api-1", tab: "logs" });
+  fakeDocker({ stats: STATS("2.00%", "20MB / 101GB") });
+  t.view.poll(t.cx);
+  await t.settle();
+  const all = t.render().texts.join("\n");
+  assert.match(all, /chart to 5 %/);
+  assert.match(all, /chart to 25 MB/);
+});
+
+test("a tab whose script changed (a mod update) gets a new terminal, and the old one ends", async () => {
+  reset();
+  const name = termName("shop-api-1", "top");
+  const old = name.replace(/-[0-9a-f]{4}$/, "-0000");
+  const unversioned = name.replace(/-[0-9a-f]{4}$/, "");
+  state.hc = (args) => {
+    if (args[0] === "ls") return { code: 0, stdout: JSON.stringify({ terminals: [{ name: old, address: "t20", state: "live" }, { name: unversioned, address: "t19", state: "live" }] }), stderr: "" };
+    if (args[0] === "run") return { code: 0, stdout: '{"address":"t21"}', stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  await openDashboard("shop-api-1", "top");
+  assert.ok(state.hcs.some((a) => a[0] === "run" && a.includes(name)));
+  assert.deepEqual(state.hcs.filter((a) => a[0] === "kill").map((a) => a[1]).sort(), ["t19", "t20"]);
+  assert.deepEqual(state.overlays.at(-1).layout.children[1].content, { terminal: "t21" });
 });
 
 test("the header draws CPU against a 5 % floor and memory against its peak", async () => {

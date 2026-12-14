@@ -28,8 +28,10 @@ export function hashName(name) {
 }
 
 // hc names are 1-32 chars of a-z 0-9 - _; container names can be longer.
+// The last part fingerprints the tab's script, so after a mod update a tab
+// gets a terminal running the new script instead of reusing the old one.
 export function termName(name, tab) {
-  return `corral-${hashName(name)}-${tab}`;
+  return `corral-${hashName(name)}-${tab}-${hashName(wrapperScript(tab)).slice(0, 4)}`;
 }
 
 export function heartbeatPath(name) {
@@ -145,7 +147,16 @@ export function ensureTerminal(name, tab) {
 }
 
 async function startTerminal(name, tab, want) {
-  const found = (await liveTerminals()).find((t) => t.name === want);
+  const live = await liveTerminals();
+  // This tab's terminals from an older version of the mod.
+  const family = `corral-${hashName(name)}-${tab}-`;
+  for (const t of live) {
+    // (also the unversioned names the first release used)
+    if ((t.name?.startsWith(family) || t.name === family.slice(0, -1)) && t.name !== want) {
+      try { await hc(["kill", t.address]); } catch { /* ends with its heartbeat */ }
+    }
+  }
+  const found = live.find((t) => t.name === want);
   if (found) return found.address;
   let r = null;
   let err = null;
@@ -290,9 +301,15 @@ function splitList(text) {
   return (text ?? "").split(",").filter(Boolean);
 }
 
-// Bar heights, 0..1, against the highest sample, or `max` if that's higher.
-export function sparkBars(samples, key, max) {
-  const top = Math.max(max, ...samples.map((s) => s[key] ?? 0));
+// A chart's top: a quarter above its highest sample, so a steady value
+// doesn't fill the chart, and never below `floor`.
+export function chartTop(samples, key, floor) {
+  return Math.max(floor, 1.25 * Math.max(0, ...samples.map((s) => s[key] ?? 0)));
+}
+
+// Bar heights, 0..1, against chartTop.
+export function sparkBars(samples, key, floor) {
+  const top = chartTop(samples, key, floor);
   return samples.map((s) => (top > 0 ? (s[key] ?? 0) / top : 0));
 }
 
@@ -472,11 +489,12 @@ export class Dashboard extends View {
       .child(label);
   }
 
-  chart(t, title, bars, value, color) {
+  chart(t, title, bars, value, color, scale) {
     return v_flex().flex_1().min_w(0).gap(3)
       .child(h_flex().gap(6).text_size(11)
         .child(div().flex_none().text_color(t.dim).child(title))
-        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(value)))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(value))
+        .when(Boolean(scale), (el) => el.child(div().flex_none().text_color(t.dim).child(scale))))
       .child(h_flex().h(28).gap(1).items_end().overflow_hidden()
         .children(bars.map((b) => div().flex_none().w(3).h(Math.max(1, Math.round(b * 28))).rounded(1).bg(t[color]))));
   }
@@ -512,8 +530,10 @@ export class Dashboard extends View {
       .child(actions);
 
     const charts = h_flex().gap(16)
-      .child(this.chart(t, "CPU", sparkBars(this.samples, "cpu", CPU_FLOOR), s ? `${Math.round(s.cpu)} %` : "–", "working"))
-      .child(this.chart(t, "MEM", sparkBars(this.samples, "mem", 0), s ? `${bytes(s.mem)} / ${bytes(s.limit)}` : "–", "done"));
+      .child(this.chart(t, "CPU", sparkBars(this.samples, "cpu", CPU_FLOOR), s ? `${Math.round(s.cpu)} %` : "–", "working",
+        this.samples.length ? `chart to ${Math.round(chartTop(this.samples, "cpu", CPU_FLOOR))} %` : null))
+      .child(this.chart(t, "MEM", sparkBars(this.samples, "mem", 0), s ? `${bytes(s.mem)} / ${bytes(s.limit)}` : "–", "done",
+        this.samples.length ? `chart to ${bytes(chartTop(this.samples, "mem", 0))}` : null));
 
     const facts = h_flex().gap(10).text_size(11).text_color(t.dim)
       .children((info?.ports ?? []).map((p) => {
