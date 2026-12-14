@@ -31,6 +31,17 @@ herdr-app check ~/.config/herdr-app/mods/container-corral
 
 Herdr docks it on the right the first time it sees the folder. It's also in the command palette as **Docker containers**.
 
+### Updating
+
+Herdr doesn't update mods by itself: a mod is a copy of the files, and Herdr's agent never overwrites a mod that's already there (it would add a second one under a new name). To get a newer version:
+
+```sh
+cd container-corral && git pull   # or clone it again
+./install.sh                      # copies the mod over yours and checks it
+```
+
+or ask Herdr's agent to *replace* your `container-corral` mod with the latest from this repo. Herdr reloads the panel at once; close any open dashboard windows (✕) and reopen them to get their new terminals. Watch this repo's releases on GitHub to hear about new versions; the mod itself never checks (it makes no network requests).
+
 ### Showing, hiding and removing it
 
 Herdr has no on/off switch for mods: a mod is on while its folder is in `~/.config/herdr-app/mods/`, and your layout decides where it shows.
@@ -45,7 +56,7 @@ Tested on Linux with herdr-app 0.1.21. The shell, inspect and compose tabs run `
 
 ### What it runs
 
-It runs `docker` commands (listing, stats, events, disk usage, and the actions you click), opens tabs running `docker logs`/`exec`/`inspect`/`compose`, and opens port URLs in your browser. A dashboard starts its tabs' terminals with Herdr's `hc` (named `corral-<hash>-<tab>-<script fingerprint>`, no Herdr tab of their own; after an update to the mod a tab gets a fresh terminal and the old one ends) and keeps a heartbeat file in `~/.config/herdr-app/cache/container-corral/` while it's open; each terminal ends itself within about 20 s of the heartbeat stopping, so a window closed any way leaves nothing running. While a dashboard is open it runs `docker stats` for that container every 2 s; its last 60 samples are kept in memory until Herdr restarts. It reads the compose files named in your containers' labels only to check they exist on this machine. It makes no network requests of its own and sends nothing anywhere.
+It runs `docker` commands (listing, stats, events, disk usage, and the actions you click), opens tabs running `docker logs`/`exec`/`inspect`/`compose`, and opens port URLs in your browser. A dashboard starts two terminals with Herdr's `hc`, one for its Shell tab and one for the others (named `corral-<hash>-<shell|view>-<script fingerprint>`, no Herdr tab of their own; after an update to the mod a window gets fresh ones and the old ones end) and keeps a heartbeat file in `~/.config/herdr-app/cache/container-corral/` while it's open; each terminal ends itself within about 20 s of the heartbeat stopping, so a window closed any way leaves nothing running. While a dashboard is open it runs `docker stats` for that container every 2 s; its last 60 samples are kept in memory until Herdr restarts. It reads the compose files named in your containers' labels to check they exist on this machine, and the dashboard's Compose tab shows a service's config through `docker compose config`, with secret-looking values masked. It makes no network requests of its own and sends nothing anywhere.
 
 ## Developing
 
