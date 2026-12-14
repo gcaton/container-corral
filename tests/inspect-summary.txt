@@ -38,5 +38,8 @@ LABELS
   herdr.demo=1
 
 HEALTH
-  healthy, failing streak 0, last checks: 0 0 0 0 0
+  unhealthy, failing streak 2
+  @check 0 "ok"
+  @check 1 "  % Total    % Received\r100   7  0\ncurl: (7) Failed to connect to db port 5432: Connection refused\n"
+  @check 1 "  % Total\r\ncurl: (7) Failed to connect to db port 5432: Password=hunter6\n"
 

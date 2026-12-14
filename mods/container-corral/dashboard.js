@@ -139,8 +139,9 @@ LABELS
 {{range $k, $v := .Config.Labels}}  {{$k}}={{$v}}
 {{end}}
 HEALTH
-{{with index .State "Health"}}  {{.Status}}, failing streak {{.FailingStreak}}, last checks:{{range .Log}} {{.ExitCode}}{{end}}
-{{else}}  no healthcheck
+{{with index .State "Health"}}  {{.Status}}, failing streak {{.FailingStreak}}
+{{range .Log}}  @check {{.ExitCode}} {{json .Output}}
+{{end}}{{else}}  no healthcheck
 {{end}}
 '
 tidy='
@@ -162,7 +163,19 @@ tidy='
     }
     return out s
   }
-  function head(s) { if (sec != "" && !n) print "  (none)"; if (sec == "LABELS" && hidden) printf "  \\033[2m+ %d com.docker.compose.* labels\\033[0m\\n", hidden; print ""; printf "\\033[1m%s\\033[0m\\n", s; sec = s; n = 0; hidden = 0 }
+  # A check'"'"'s output (a JSON string): its last non-blank line.
+  function lastline(j,   parts, k, x) {
+    sub(/^"/, "", j); sub(/"$/, "", j)
+    gsub(/\\\\[rn]/, "\\n", j)
+    k = split(j, parts, "\\n")
+    for (; k > 0; k--) { x = parts[k]; if (x ~ /[^ \\t]/) break }
+    gsub(/\\\\"/, "\\"", x); gsub(/\\\\u0026/, "\\\\&", x); gsub(/\\\\u003c/, "<", x); gsub(/\\\\u003e/, ">", x); gsub(/\\\\t/, " ", x); gsub(/\\\\\\\\/, "\\\\", x)
+    sub(/^[ \\t]+/, "", x)
+    return x
+  }
+  function head(s) {
+    if (sec == "HEALTH" && codes != "") { print "  last checks:" codes; n++; if (fail != "") print "  last failure: " mask(lastline(fail)); codes = ""; fail = "" }
+    if (sec != "" && !n) print "  (none)"; if (sec == "LABELS" && hidden) printf "  \\033[2m+ %d com.docker.compose.* labels\\033[0m\\n", hidden; print ""; printf "\\033[1m%s\\033[0m\\n", s; sec = s; n = 0; hidden = 0 }
   NR == 1 { sub(/^\\//, ""); printf "\\033[1m%s\\033[0m\\n", $0; next }
   /^[A-Z]+$/ { head($0); next }
   /^ *$/ { next }
@@ -171,6 +184,7 @@ tidy='
     i = index($0, "="); name = substr($0, 3, i - 3)
     if (toupper(name) ~ /PASS|SECRET|TOKEN|KEY|CREDENTIAL|PRIVATE/) { print substr($0, 1, i) "••••"; n++; next }
   }
+  sec == "HEALTH" && /^  @check / { codes = codes " " $2; if ($2 != 0) { fail = $0; sub(/^  @check -?[0-9]+ /, "", fail) }; next }
   sec == "LABELS" && /^  com\\.docker\\.compose\\./ { hidden++; next }
   { print mask($0); if (sec != "") n++ }
   END { head("") }
@@ -362,6 +376,11 @@ export function parseInspect(j) {
     health: j.State?.Health?.Status ?? null,
     startedAt: j.State?.StartedAt ?? null,
     exitCode: j.State?.ExitCode ?? null,
+    oomKilled: Boolean(j.State?.OOMKilled),
+    error: j.State?.Error ?? "",
+    finishedAt: j.State?.FinishedAt ?? null,
+    failingStreak: j.State?.Health?.FailingStreak ?? 0,
+    lastFailure: [...(j.State?.Health?.Log ?? [])].reverse().find((l) => l.ExitCode !== 0)?.Output ?? null,
     restarts: j.RestartCount ?? 0,
     image: j.Config?.Image ?? "",
     project: labels["com.docker.compose.project"] ?? null,
@@ -373,6 +392,60 @@ export function parseInspect(j) {
     } : null,
     ports,
   };
+}
+
+// Hides secret-looking values: key=value pairs whose key names a password,
+// secret, token or key (connection strings), and passwords in URLs. The
+// Inspect tab's awk does the same.
+export function maskSecrets(text) {
+  return String(text ?? "")
+    .replace(/((?:password|passwd|pwd|secret|token|api_?key|access_?key)[^=;&,"\s']*=)[^;&,"\s']*/gi, "$1••••")
+    .replace(/:\/\/([^:/@\s]+):[^@/\s]+@/g, "://$1:••••@");
+}
+
+// The last non-blank line of a command's output (curl's progress meter ends
+// lines with \r).
+function lastLine(text) {
+  return String(text ?? "").split(/[\r\n]/).map((l) => l.trim()).filter(Boolean).at(-1) ?? "";
+}
+
+// What an exit code usually means.
+function exitMeaning(code, oom) {
+  if (code === 137) return oom ? "out of memory (OOM killed)" : "killed (SIGKILL, or a stop that timed out)";
+  const known = {
+    0: "finished normally", 125: "docker couldn't run it", 126: "command can't be run",
+    127: "command not found", 130: "interrupted (Ctrl-C)", 134: "aborted (SIGABRT)",
+    139: "crashed (segfault)", 143: "stopped (SIGTERM)",
+  };
+  if (code in known) return known[code];
+  return code > 128 && code < 160 ? `ended by signal ${code - 128}` : "error";
+}
+
+// The header's problem line, or null: why a container isn't running, or what
+// its failing health check says. { text, tip, level (a theme status key) }.
+export function problemLine(info, now = Date.now()) {
+  if (!info) return null;
+  const when = Date.parse(info.finishedAt ?? "");
+  const ago = when > 0 ? `${age(now - when)} ago` : null;
+  const why = `${info.exitCode}: ${exitMeaning(info.exitCode, info.oomKilled)}`;
+  const err = info.error ? maskSecrets(info.error) : null;
+  if (info.state === "exited" || info.state === "dead") {
+    const text = [`Exited ${why}`, err, ago].filter(Boolean).join(" · ");
+    const fine = (info.exitCode === 0 || info.exitCode === 143) && !info.oomKilled;
+    return { text, tip: text, level: fine ? "dim" : "blocked" };
+  }
+  if (info.state === "restarting") {
+    const text = [`Restarting, ${info.restarts} restarts so far; last exit ${why}`, err].filter(Boolean).join(" · ");
+    return { text, tip: text, level: "blocked" };
+  }
+  if (info.state === "created") return { text: "Created, never started", tip: "Created, never started", level: "dim" };
+  if (info.state === "running" && info.health === "unhealthy") {
+    const out = info.lastFailure ?? "";
+    const text = `Health check failing (${info.failingStreak} in a row)${out ? `: ${maskSecrets(lastLine(out))}` : ""}`;
+    const tip = out ? `Last failing check:\n${maskSecrets(out.replace(/\r/g, "\n").trim()).slice(0, 1200)}` : text;
+    return { text, tip, level: "blocked" };
+  }
+  return null;
 }
 
 function splitList(text) {
@@ -620,7 +693,10 @@ export class Dashboard extends View {
       .child(this.chart(t, "MEM", sparkBars(this.samples, "mem", 0), s ? `${bytes(s.mem)} / ${bytes(s.limit)}` : "–", "done",
         this.samples.length ? `chart to ${bytes(chartTop(this.samples, "mem", 0))}` : null));
 
+    const problem = problemLine(info);
     const facts = h_flex().gap(10).text_size(11).text_color(t.dim)
+      .when(Boolean(problem), (el) => el.child(div().id("dash-problem").flex_shrink(1).min_w(0).max_w(520).truncate()
+        .text_color(t[problem.level]).tooltip(problem.tip).child(problem.text)))
       .children((info?.ports ?? []).map((p) => {
         const el = div().id(`dash-port-${p.label}`).flex_none().text_color(t.muted).child(p.label);
         const url = p.tcp ? portUrl(p, this.host) : null;

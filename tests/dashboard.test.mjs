@@ -87,14 +87,15 @@ test("closing removes the heartbeat, kills only this container's terminals, clos
 
 // ---- The header ----
 
-const { parseStats, parseSize, parseInspect, sparkBars, chartTop } = await loadModule("dashboard.js");
+const { parseStats, parseSize, parseInspect, sparkBars, chartTop, problemLine } = await loadModule("dashboard.js");
 import { makeDashboard } from "./helpers.mjs";
 
-function inspectJson({ status = "running", health = null, restarts = 0, startedAt = new Date(Date.now() - 3 * 3600e3).toISOString(), exitCode = 0, ports = {}, labels = {} } = {}) {
+function inspectJson({ status = "running", health = null, restarts = 0, startedAt = new Date(Date.now() - 3 * 3600e3).toISOString(), finishedAt = "2026-12-14T01:00:00Z", exitCode = 0, oom = false, error = "", checks = [], streak = 0, ports = {}, labels = {} } = {}) {
   return JSON.stringify([{
     Name: "/shop-api-1",
     RestartCount: restarts,
-    State: { Status: status, Running: status === "running", StartedAt: startedAt, FinishedAt: "2026-12-14T01:00:00Z", ExitCode: exitCode, ...(health ? { Health: { Status: health } } : {}) },
+    State: { Status: status, Running: status === "running", StartedAt: startedAt, FinishedAt: finishedAt, ExitCode: exitCode, OOMKilled: oom, Error: error,
+      ...(health ? { Health: { Status: health, FailingStreak: streak, Log: checks.map(([code, out]) => ({ ExitCode: code, Output: out })) } } : {}) },
     Config: { Image: "shop/api:1.2", Labels: labels },
     NetworkSettings: { Ports: ports },
   }]);
@@ -461,4 +462,47 @@ test("⤢ steps the window through three sizes, kept across tab switches", async
   t.click("dash-size");
   await t.settle();
   assert.deepEqual(size(), [760, 520], "and back");
+});
+
+const ago = (min) => new Date(Date.now() - min * 60e3).toISOString();
+const problemOf = (o) => problemLine(parseInspect(JSON.parse(inspectJson(o))[0]));
+
+test("why it stopped: exit code, its meaning, OOM, docker's error and when", () => {
+  const oom = problemOf({ status: "exited", exitCode: 137, oom: true, finishedAt: ago(3) });
+  assert.match(oom.text, /^Exited 137: out of memory .*3 min ago$/);
+  assert.equal(oom.level, "blocked");
+  assert.match(problemOf({ status: "exited", exitCode: 137, finishedAt: ago(3) }).text, /killed \(SIGKILL/, "137 without OOM is a kill");
+  assert.match(problemOf({ status: "exited", exitCode: 0, finishedAt: ago(1) }).text, /^Exited 0: finished normally/);
+  assert.equal(problemOf({ status: "exited", exitCode: 0, finishedAt: ago(1) }).level, "dim");
+  assert.match(problemOf({ status: "exited", exitCode: 143, finishedAt: ago(1) }).text, /stopped \(SIGTERM\)/);
+  assert.match(problemOf({ status: "exited", exitCode: 139, finishedAt: ago(1) }).text, /crashed \(segfault\)/);
+  assert.match(problemOf({ status: "exited", exitCode: 127, finishedAt: ago(1) }).text, /command not found/);
+  assert.match(problemOf({ status: "exited", exitCode: 3, finishedAt: ago(1) }).text, /Exited 3: error/);
+  const err = problemOf({ status: "exited", exitCode: 128, error: "failed to create task: mount /x: no such file", finishedAt: ago(1) });
+  assert.match(err.text, /no such file/);
+  const loop = problemOf({ status: "restarting", exitCode: 1, restarts: 4 });
+  assert.match(loop.text, /^Restarting, 4 restarts so far; last exit 1: error/);
+  assert.equal(problemOf({ status: "running" }), null, "nothing to say");
+  assert.equal(problemOf({ status: "running", health: "healthy", checks: [[0, "ok"]] }), null);
+});
+
+test("a failing health check shows its last line of output, secrets masked", () => {
+  const curl = "  % Total    % Received\r100   7  0\ncurl: (7) Failed to connect to localhost port 80\n";
+  const p = problemOf({ status: "running", health: "unhealthy", streak: 3, checks: [[0, "ok"], [1, curl]] });
+  assert.equal(p.text, "Health check failing (3 in a row): curl: (7) Failed to connect to localhost port 80");
+  assert.equal(p.level, "blocked");
+  assert.match(p.tip, /% Received/, "the tooltip has the whole output");
+  const pw = problemOf({ status: "running", health: "unhealthy", streak: 1, checks: [[1, "psql: Server=db;Password=hunter9 refused"]] });
+  assert.doesNotMatch(pw.text + pw.tip, /hunter9/);
+  assert.match(pw.text, /Password=••••/);
+});
+
+test("the header shows why the container stopped", async () => {
+  const t = await makeDashboard({ dashboard: "stopped-api-1", tab: "logs" });
+  fakeDocker({ info: inspectJson({ status: "exited", exitCode: 137, oom: true, finishedAt: ago(5) }) });
+  t.view.refreshInspect(t.cx);
+  await t.settle();
+  const r = t.render();
+  assert.ok(r.texts.some((x) => /^Exited 137: out of memory/.test(x)));
+  assert.match(r.els.get("dash-problem").tip, /out of memory/);
 });

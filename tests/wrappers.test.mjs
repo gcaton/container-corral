@@ -253,7 +253,11 @@ test("inspect shows a readable summary: secrets masked, compose labels folded, p
   assert.match(out, /Username=app;Password=••••;Port=5432/, "secrets inside connection strings");
   assert.match(out, /postgres:\/\/app:••••@db:5432\/shop/, "passwords in URLs");
   assert.match(out, /User Id=sa;pwd=••••'/, "and in the command line");
-  assert.doesNotMatch(out, /hunter[345]/);
+  assert.doesNotMatch(out, /hunter[3456]/);
+  assert.match(out, /^  unhealthy, failing streak 2$/m);
+  assert.match(out, /^  last checks: 0 1 1$/m);
+  assert.match(out, /^  last failure: curl: \(7\) Failed to connect to db port 5432: Password=••••$/m);
+  assert.doesNotMatch(out, /@check/);
   assert.match(out, /LOG_LEVEL=info/);
   assert.match(out, /herdr\.demo=1/);
   assert.doesNotMatch(out, /com\.docker\.compose\.config-hash/);
@@ -288,11 +292,17 @@ test("the inspect template works on a container without a healthcheck", async (t
     t.skip("no docker here");
     return;
   }
+  const sick = `${name}-hc`;
   try {
     const out = execFileSync("docker", ["inspect", "--format", tpl, name], { encoding: "utf8" });
     assert.match(out, /state {6}running/);
     assert.match(out, /no healthcheck/);
+    // and one whose check fails, so its log has entries
+    execFileSync("docker", ["run", "-d", "--rm", "--name", sick, "--health-cmd", "echo nope; exit 1", "--health-interval", "1s", "alpine", "sleep", "60"], { stdio: "ignore" });
+    await sleep(2500);
+    const out2 = execFileSync("docker", ["inspect", "--format", tpl, sick], { encoding: "utf8" });
+    assert.match(out2, /@check 1 "nope\\n"/);
   } finally {
-    execFileSync("docker", ["rm", "-f", name], { stdio: "ignore" });
+    execFileSync("docker", ["rm", "-f", name, sick], { stdio: "ignore" });
   }
 });
