@@ -1,5 +1,7 @@
 // Helpers shared by the panel (main.js) and the dashboard (dashboard.js).
 
+import { exec, readTextFile } from "herdr";
+
 // docker's State → a theme status color.
 export const STATE_COLOR = {
   running: "done",
@@ -68,4 +70,58 @@ export function portUrl(p, host) {
     name = any || loopback ? "localhost" : p.ip;
   }
   return `${p.tls ? "https" : "http"}://${name}:${p.host}`;
+}
+
+// `docker compose` with a project's own files, as compose labels record them:
+// info is { dir, files, envFiles }.
+export function composeBase(project, info) {
+  return ["docker", "compose", "-p", project, "--project-directory", info.dir,
+    ...info.files.flatMap((f) => ["-f", f]),
+    ...info.envFiles.flatMap((f) => ["--env-file", f])];
+}
+
+// Runs "$@" in a tab that stays open, with the outcome, until Enter.
+export const TAB_SCRIPT = '"$@"; s=$?; echo; [ $s -eq 0 ] && echo "Done." || echo "Failed (exit $s)."; echo "Press Enter to close."; read _';
+
+// Whether every file exists on this machine (compose ran here, not on a remote host).
+export async function filesHere(files) {
+  if (files.length === 0) return false;
+  for (const f of files) {
+    try {
+      if ((await readTextFile(f)) == null) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The services compose builds from a Dockerfile; null when compose can't say.
+export async function composeBuilds(project, info) {
+  try {
+    const [cmd, ...args] = composeBase(project, info);
+    const r = await exec(cmd, [...args, "config", "--format", "json"], { timeout: 30000 });
+    if (r.code !== 0) return null;
+    const services = JSON.parse(r.stdout).services ?? {};
+    return new Set(Object.keys(services).filter((s) => services[s]?.build));
+  } catch {
+    return null;
+  }
+}
+
+// The tab that rebuilds (or, for an image service, pulls) one service and
+// recreates its container, leaving the services it depends on alone.
+export function rebuildTab(project, info, service, build) {
+  const how = build ? ["--build"] : ["--pull", "always"];
+  return {
+    name: `${build ? "rebuild" : "pull & recreate"}: ${service}`,
+    folder: info.dir,
+    argv: ["sh", "-c", TAB_SCRIPT, "sh", ...composeBase(project, info), "up", "-d", ...how, "--force-recreate", "--no-deps", service],
+  };
+}
+
+export function rebuildTip(build, service) {
+  return build
+    ? `Rebuild: build ${service}'s image and recreate its container (compose up --build --force-recreate --no-deps)`
+    : `Pull & recreate: pull ${service}'s image and recreate its container (compose up --pull always --force-recreate --no-deps)`;
 }

@@ -19,7 +19,7 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
 
 **The dashboard** is a Herdr window (760×520), split into a 150px header (this mod) over a terminal. The header is on the `chrome` background with a `border` line below it, padded 12px, in four rows:
 
-1. The status dot, the service (or container) name (13px, semibold), "project · image" in `dim`, then on the right the status ("Up 3 h (healthy)", "Exited (137)", or "not found, waiting" in `blocked`), the actions (▶ start in `done` when stopped; ↻ restart and ■ stop when running; "verb…" in `working` while one runs) and ✕.
+1. The status dot, the service (or container) name (13px, semibold), "project · image" in `dim`, then on the right the status ("Up 3 h (healthy)", "Exited (137)", or "not found, waiting" in `blocked`), the actions (▶ start in `done` when stopped; ↻ restart and ■ stop when running; ⚒ rebuild or ⤓ pull & recreate as on the rows; "verb…" in `working` while one runs) and ✕.
 2. Two charts side by side, "CPU 4 %" and "MEM 220 MB / 537 MB": a 28px-tall strip of up to 60 bars, 3px wide with a 1px gap, bottom-aligned, CPU in `working` and memory in `done`. Each scales to its own peak (CPU never below 5 %), so changes show; memory's limit is in the text.
 3. Ports (links, like the panel's), "restarts N", "net …", "block …", "pids N", 11px in `dim`.
 4. The tabs Logs · Shell · Processes · Inspect (11.5px); the active one has the `hover` background and `foreground` text.
@@ -41,7 +41,8 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
   - running: ■ stop, ⏸ pause
   - paused: ▶ unpause
   - stopped: ▶ start, `rm`
-  - always: ↻ restart, `logs` (a Herdr tab following them), `i` (inspect in a pager tab), ⧉ (copy the name; shift-click copies the full ID; shows ✓ for 1.5 s)
+  - always: ↻ restart, `logs` (a Herdr tab following them),
+  - compose containers whose files are on this machine: ⚒ rebuild (`compose up -d --build --force-recreate --no-deps <service>`), or ⤓ pull & recreate (`--pull always` instead of `--build`) when `compose config --format json` shows the service has no `build`. It runs in a tab like `up`, and its exit isn't reported. `i` (inspect in a pager tab), ⧉ (copy the name; shift-click copies the full ID; shows ✓ for 1.5 s)
   - running only: `sh` (a shell tab, bash if the image has it)
 
   While an action runs, a braille spinner replaces the dot and shows "verb…".
@@ -82,6 +83,7 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
   - `start|stop|restart|pause|unpause|rm <id>`
   - `compose -p <project> start|stop|restart|rm -f|logs`
   - `system prune -f`
+  - `compose … config --format json`, once per project whose files are here, to see which services build
   - for an open dashboard: `stats --no-stream --format '{{json .}}' <name>`, `inspect <name>`, `start|stop|restart <name>`
 - Tabs it opens with `run("tab.new", { name, argv | folder })`: logs, `exec -it … sh -c 'command -v bash && exec bash || exec sh'`, `inspect | $PAGER`, and compose `up -d`/`pull`/`down`. The compose commands pass `--project-directory`, every `-f` and `--env-file` taken from the containers' compose labels.
 - The dashboard window: `openOverlay({ kind: "window", key: "corral:<name>", width: 760, height: 520, layout: { type: "column", children: [ { type: "block", size: { px: 150 }, content: { mod: "container-corral", props: { dashboard: <name>, tab } } }, { type: "block", content: { terminal: <address> } } ] } })`. Switching tabs opens the same key again with the tab's terminal.

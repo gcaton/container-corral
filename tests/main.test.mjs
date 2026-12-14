@@ -370,3 +370,67 @@ test("given dashboard props, the mod is a dashboard header and polls no containe
   assert.ok(texts.includes("shop-api-1"));
   assert.ok(!state.execs.some((e) => e[1] === "ps"));
 });
+
+// ── rebuild ──────────────────────────────────────────────────────────────────
+
+// `docker ps` lists `lines`; `compose … config` says which services build.
+async function loadCompose(t, lines, builds = { api: true, web: false }) {
+  const ps = lines.join("\n");
+  const services = Object.fromEntries(Object.entries(builds).map(([s, b]) => [s, b ? { build: { context: "." }, image: `shop-${s}` } : { image: "nginx" }]));
+  state.exec = (cmd, args) => {
+    if (args[0] === "ps") return { code: 0, stdout: ps, stderr: "" };
+    if (args[0] === "compose" && args.includes("config")) return { code: 0, stdout: JSON.stringify({ services }), stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  t.view.refresh(t.cx);
+  await t.settle();
+  await t.settle();
+}
+
+function hereFiles() {
+  state.files.add("/w/shop/a.yml");
+  state.files.add("/w/shop/b.yml");
+}
+
+test("a row offers rebuild for a service compose builds, and runs it in a tab", async () => {
+  const t = makeView();
+  hereFiles();
+  await loadCompose(t, [psLine({ id: "a", name: "shop-api-1", labels: COMPOSE("shop", "api") })]);
+  t.render();
+  state.els.get("row-a").hover(true, t.cx);
+  const { els } = t.render();
+  assert.match(els.get("rebuild-a").tip, /^Rebuild/);
+  t.click("rebuild-a");
+  const { name, args } = state.runs.at(-1);
+  assert.equal(name, "tab.new");
+  assert.equal(args.name, "rebuild: api");
+  assert.deepEqual(args.argv.slice(4), [
+    "docker", "compose", "-p", "shop", "--project-directory", "/w/shop",
+    "-f", "/w/shop/a.yml", "-f", "/w/shop/b.yml", "--env-file", "/w/shop/.env",
+    "up", "-d", "--build", "--force-recreate", "--no-deps", "api",
+  ]);
+  assert.ok(t.view.expectedExit.a, "its exit isn't reported");
+});
+
+test("a row offers pull & recreate for a service that uses an image", async () => {
+  const t = makeView();
+  hereFiles();
+  await loadCompose(t, [psLine({ id: "w", name: "shop-web-1", labels: COMPOSE("shop", "web") })]);
+  t.render();
+  state.els.get("row-w").hover(true, t.cx);
+  const { els } = t.render();
+  assert.match(els.get("rebuild-w").tip, /^Pull & recreate/);
+  t.click("rebuild-w");
+  assert.equal(state.runs.at(-1).args.name, "pull & recreate: web");
+  assert.deepEqual(state.runs.at(-1).args.argv.slice(-7), ["up", "-d", "--pull", "always", "--force-recreate", "--no-deps", "web"]);
+});
+
+test("no rebuild without the compose files here, or for a standalone container", async () => {
+  const t = makeView();
+  await loadCompose(t, [psLine({ id: "a", labels: COMPOSE("shop", "api") }), psLine({ id: "s", name: "scratch" })]);
+  for (const id of ["a", "s"]) {
+    t.render();
+    state.els.get(`row-${id}`).hover(true, t.cx);
+    assert.ok(!t.render().els.has(`rebuild-${id}`), id);
+  }
+});

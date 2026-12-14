@@ -10,8 +10,8 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { appHome, exec, hc, notify, openOverlay, closeOverlay, theme, checking, props } from "herdr";
-import { STATE_COLOR, errText, portUrl, remoteHost } from "./common.js";
+import { appHome, exec, hc, notify, openOverlay, closeOverlay, theme, checking, props, run } from "herdr";
+import { STATE_COLOR, errText, portUrl, remoteHost, filesHere, composeBuilds, rebuildTab, rebuildTip } from "./common.js";
 
 export const TABS = ["logs", "shell", "top", "inspect"];
 export const HEADER_PX = 150;
@@ -225,8 +225,17 @@ export function parseInspect(j) {
     image: j.Config?.Image ?? "",
     project: labels["com.docker.compose.project"] ?? null,
     service: labels["com.docker.compose.service"] ?? null,
+    compose: labels["com.docker.compose.project.working_dir"] ? {
+      dir: labels["com.docker.compose.project.working_dir"],
+      files: splitList(labels["com.docker.compose.project.config_files"]),
+      envFiles: splitList(labels["com.docker.compose.project.environment_file"]),
+    } : null,
     ports,
   };
+}
+
+function splitList(text) {
+  return (text ?? "").split(",").filter(Boolean);
 }
 
 // Bar heights, 0..1, against the highest sample, or `max` if that's higher.
@@ -281,6 +290,8 @@ export class Dashboard extends View {
     this.busy = null;
     this.host = null;
     this.polls = 0;
+    this.build = null; // true: rebuild; false: pull & recreate; null: neither
+    this.buildChecked = null; // the compose files it was worked out for
     if (checking()) return;
     cx.timer.every(STATS_MS, (cx) => this.poll(cx));
     cx.timer.every(BEAT_MS, () => { beat(this.name, { create: false }); });
@@ -331,7 +342,29 @@ export class Dashboard extends View {
       }
       this.missing = !this.info;
       cx.notify();
+      this.checkRebuild(cx);
     });
+  }
+
+  // Works out (once per set of compose files) whether rebuild applies here.
+  checkRebuild(cx) {
+    const info = this.info;
+    const c = info?.compose;
+    const key = c && info.service ? `${info.project}\n${c.files.join(",")}` : null;
+    if (key === this.buildChecked) return;
+    this.buildChecked = key;
+    if (!key) { this.build = null; return; }
+    cx.spawn(async (cx) => {
+      const builds = (await filesHere(c.files)) ? await composeBuilds(info.project, c) : null;
+      this.build = builds ? builds.has(info.service) : null;
+      cx.notify();
+    });
+  }
+
+  rebuild() {
+    const info = this.info;
+    if (this.build === null || !info?.compose) return;
+    run("tab.new", rebuildTab(info.project, info.compose, info.service, this.build));
   }
 
   act(verb, cx) {
@@ -395,7 +428,10 @@ export class Dashboard extends View {
       .when(Boolean(busy), (el) => el.child(div().text_size(11).text_color(t.working).child(`${busy}…`)))
       .when(!busy && Boolean(info) && !running, (el) => el.child(this.control(t, "dash-start", "▶ start", "docker start", (cx) => this.act("start", cx), t.done)))
       .when(!busy && running, (el) => el
-        .child(this.control(t, "dash-restart", "↻ restart", "docker restart", (cx) => this.act("restart", cx)))
+        .child(this.control(t, "dash-restart", "↻ restart", "docker restart", (cx) => this.act("restart", cx))))
+      .when(!busy && this.build !== null && Boolean(info?.service), (el) => el
+        .child(this.control(t, "dash-rebuild", this.build ? "⚒ rebuild" : "⤓ pull & recreate", rebuildTip(this.build, info.service), () => this.rebuild())))
+      .when(!busy && running, (el) => el
         .child(this.control(t, "dash-stop", "■ stop", "docker stop", (cx) => this.act("stop", cx))))
       .child(this.control(t, "dash-close", "✕", "Close (ends its logs and shell)", (cx) => {
         cx.spawn(async () => { await closeDashboard(this.name, this.overlay); });

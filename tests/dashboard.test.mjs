@@ -313,3 +313,36 @@ test("the header's timed beats never recreate a heartbeat that closing removed",
   assert.ok(touches.length > 0);
   for (const e of touches) assert.deepEqual(e, ["touch", "-c", heartbeatPath("shop-api-1")]);
 });
+
+test("the dashboard offers rebuild for a compose service whose files are here", async () => {
+  const t = await makeDashboard({ dashboard: "shop-api-1", tab: "logs" });
+  state.files.add("/w/shop/compose.yml");
+  const labels = {
+    "com.docker.compose.project": "shop", "com.docker.compose.service": "api",
+    "com.docker.compose.project.working_dir": "/w/shop",
+    "com.docker.compose.project.config_files": "/w/shop/compose.yml",
+  };
+  const base = inspectJson({ labels });
+  state.exec = (cmd, args) => {
+    if (args[0] === "inspect") return { code: 0, stdout: base, stderr: "" };
+    if (args[0] === "compose" && args.includes("config")) return { code: 0, stdout: JSON.stringify({ services: { api: { build: { context: "." } } } }), stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  t.view.refreshInspect(t.cx);
+  await t.settle();
+  await t.settle();
+  const { els } = t.render();
+  assert.ok(els.has("dash-rebuild"));
+  t.click("dash-rebuild");
+  assert.equal(state.runs.at(-1).args.name, "rebuild: api");
+  assert.deepEqual(state.runs.at(-1).args.argv.slice(-6), ["up", "-d", "--build", "--force-recreate", "--no-deps", "api"]);
+});
+
+test("the dashboard has no rebuild for a container compose didn't make", async () => {
+  const t = await makeDashboard({ dashboard: "scratch", tab: "logs" });
+  fakeDocker();
+  t.view.refreshInspect(t.cx);
+  await t.settle();
+  await t.settle();
+  assert.ok(!t.render().els.has("dash-rebuild"));
+});

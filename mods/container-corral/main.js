@@ -4,8 +4,8 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { exec, theme, run, notify, window, checking, readTextFile, nextCommand, props } from "herdr";
-import { STATE_COLOR, parsePorts, remoteHost, dotColor, loadJSON, errText, portUrl } from "./common.js";
+import { exec, theme, run, notify, window, checking, nextCommand, props } from "herdr";
+import { STATE_COLOR, parsePorts, remoteHost, dotColor, loadJSON, errText, portUrl, composeBase, TAB_SCRIPT, filesHere, composeBuilds, rebuildTab, rebuildTip } from "./common.js";
 import { Dashboard, openDashboard as openDashboardWindow } from "./dashboard.js";
 
 const POLL_MS = 4000;
@@ -209,6 +209,7 @@ export default class Containers extends View {
     this.dfLoading = false;
     this.busyGlobal = {};
     this.composeLocal = {};
+    this.composeBuild = {}; // composeKey → Set of services built from a Dockerfile
     this.moreOpen = null;
     this.copied = null;
     this.selected = null;
@@ -387,16 +388,13 @@ export default class Containers extends View {
       if (key in this.composeLocal) continue;
       this.composeLocal[key] = false;
       cx.spawn(async (cx) => {
-        let ok = info.files.length > 0;
-        for (const f of info.files) {
-          try {
-            if ((await readTextFile(f)) == null) ok = false;
-          } catch {
-            ok = false;
-          }
-        }
+        const ok = await filesHere(info.files);
         this.composeLocal[key] = ok;
         cx.notify();
+        if (ok) {
+          this.composeBuild[key] = await composeBuilds(project, info);
+          cx.notify();
+        }
       });
     }
   }
@@ -647,12 +645,24 @@ export default class Containers extends View {
   composeTab(project, info, verb) {
     const args = verb === "up" ? ["up", "-d"] : [verb];
     if (verb !== "pull") this.expectExit(this.containers.filter((c) => c.project === project));
-    const argv = ["docker", "compose", "-p", project, "--project-directory", info.dir,
-      ...info.files.flatMap((f) => ["-f", f]),
-      ...info.envFiles.flatMap((f) => ["--env-file", f]),
-      ...args];
-    const script = '"$@"; s=$?; echo; [ $s -eq 0 ] && echo "Done." || echo "Failed (exit $s)."; echo "Press Enter to close."; read _';
-    run("tab.new", { name: `compose ${verb}: ${project}`, folder: info.dir, argv: ["sh", "-c", script, "sh", ...argv] });
+    const argv = [...composeBase(project, info), ...args];
+    run("tab.new", { name: `compose ${verb}: ${project}`, folder: info.dir, argv: ["sh", "-c", TAB_SCRIPT, "sh", ...argv] });
+  }
+
+  // Whether this container's service can be rebuilt here: true (a build),
+  // false (an image: pull & recreate), or null (no compose files here).
+  rebuildable(c) {
+    if (!c.compose || !c.service || c.project === NO_PROJECT) return null;
+    const key = composeKey(c.project, c.compose);
+    const builds = this.composeLocal[key] ? this.composeBuild[key] : null;
+    return builds ? builds.has(c.service) : null;
+  }
+
+  rebuild(c) {
+    const build = this.rebuildable(c);
+    if (build === null) return;
+    this.expectExit([c]);
+    run("tab.new", rebuildTab(c.project, c.compose, c.service, build));
   }
 
   prune(cx) {
@@ -843,6 +853,8 @@ export default class Containers extends View {
       .when(paused, (el) => el.child(this.button(t, `unpause-${c.id}`, "▶", "Unpause", (cx) => this.act(c, "unpause", cx))))
       .when(!running && !paused, (el) => el.child(this.button(t, `start-${c.id}`, "▶", "Start", (cx) => this.act(c, "start", cx))))
       .child(this.button(t, `restart-${c.id}`, "↻", "Restart", (cx) => this.act(c, "restart", cx)))
+      .when(this.rebuildable(c) !== null, (el) => el.child(this.button(t, `rebuild-${c.id}`, this.rebuildable(c) ? "⚒" : "⤓",
+        rebuildTip(this.rebuildable(c), c.service), () => this.rebuild(c))))
       .when(!running && !paused, (el) => el.child(this.button(t, rmKey, armed ? "rm?" : "rm",
         armed ? "Click again to remove" : "Remove this container",
         (cx) => { if (this.confirmed(rmKey, cx)) this.act(c, "rm", cx); }, armed ? t.blocked : null)))
