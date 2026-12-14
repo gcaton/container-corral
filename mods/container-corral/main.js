@@ -4,7 +4,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { exec, theme, run, notify, window, checking, readTextFile, nextCommand } from "herdr";
+import { exec, theme, run, notify, window, checking, readTextFile, nextCommand, props } from "herdr";
 import { STATE_COLOR, parsePorts, remoteHost, dotColor, loadJSON, errText, portUrl } from "./common.js";
 import { Dashboard, openDashboard as openDashboardWindow } from "./dashboard.js";
 
@@ -185,11 +185,12 @@ function composeKey(project, info) {
 
 
 export default class Containers extends View {
-  init(props, cx) {
-    // Given `dashboard`, this copy is a container's dashboard header.
-    if (props?.dashboard) {
+  init(_props, cx) {
+    // Given `dashboard` (in props(): Herdr passes init nothing), this copy is
+    // a container's dashboard header.
+    if (props()?.dashboard) {
       this.dash = new Dashboard();
-      this.dash.init(props, cx);
+      this.dash.init(undefined, cx);
       return;
     }
     this.containers = [];

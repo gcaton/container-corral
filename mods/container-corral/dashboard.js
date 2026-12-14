@@ -10,7 +10,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { appHome, exec, hc, notify, openOverlay, closeOverlay, theme, checking } from "herdr";
+import { appHome, exec, hc, notify, openOverlay, closeOverlay, theme, checking, props } from "herdr";
 import { STATE_COLOR, errText, loadJSON, portUrl, remoteHost } from "./common.js";
 
 export const TABS = ["logs", "shell", "top", "inspect"];
@@ -262,10 +262,11 @@ function infoColor(info) {
 }
 
 export class Dashboard extends View {
-  init(props, cx) {
-    this.name = props.dashboard;
-    this.tab = props.tab ?? "logs";
-    this.overlay = props.overlay ?? null;
+  init(_props, cx) {
+    const p = props() ?? {};
+    this.name = p.dashboard;
+    this.tab = p.tab ?? "logs";
+    this.overlay = p.overlay ?? null;
     this.samples = loadJSON(`corral.samples.${this.name}`, []);
     this.latest = null;
     this.info = null;

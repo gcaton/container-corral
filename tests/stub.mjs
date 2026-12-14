@@ -17,6 +17,7 @@ export const state = {
   overlays: [], // openOverlay() specs
   closed: [], // closeOverlay() ids
   checking: true,
+  props: {}, // what props() returns: Herdr's layout props for this copy
 };
 
 export function reset() {
@@ -33,6 +34,7 @@ export function reset() {
   state.overlays.length = 0;
   state.closed.length = 0;
   state.checking = true;
+  state.props = {};
 }
 
 function element() {
@@ -87,6 +89,7 @@ export const hc = async (args) => {
 export const openOverlay = (spec) => { state.overlays.push(spec); return `o${state.overlays.length}`; };
 export const closeOverlay = (id) => { state.closed.push(id); return null; };
 export const appHome = () => "/app";
+export const props = () => state.props;
 export const theme = () => new Proxy({}, { get: (_t, k) => String(k) });
 export const run = (name, args) => { state.runs.push({ name, args }); return null; };
 export const notify = (n) => { state.notes.push(n); return String(state.notes.length); };

@@ -81,9 +81,12 @@ function harness(view, props, { focused = false } = {}) {
 }
 
 // A panel view.
+// `props` are what Herdr's props() gives this copy; init() itself gets none,
+// as in Herdr.
 export function makeView({ focused = false, props = {} } = {}) {
   reset();
-  return harness(new Containers(), props, { focused });
+  state.props = props;
+  return harness(new Containers(), undefined, { focused });
 }
 
 // A dashboard header. `keep` leaves the stub's state (and localStorage) as it
@@ -92,8 +95,9 @@ export function makeView({ focused = false, props = {} } = {}) {
 export async function makeDashboard(props, { keep = false, live = false } = {}) {
   if (!keep) reset();
   state.checking = !live;
+  state.props = props;
   const { Dashboard } = await loadModule("dashboard.js");
-  return harness(new Dashboard(), props);
+  return harness(new Dashboard(), undefined);
 }
 
 // One `docker ps --format '{{json .}}'` line.
