@@ -193,7 +193,8 @@ done
   // docker top runs ps on the host for the container's processes: ask ps for
   // the useful columns, sorted by CPU, and print them compactly, each line cut
   // to the terminal's width. Redraws in place (home, clear each line's end,
-  // then below) so nothing flickers. Plain docker top where ps can't do that.
+  // then below) so nothing flickers. Plain docker top where ps can't do that;
+  // a note instead of docker's error while the container is stopped.
   top: `printf '\\033[?25l'
 while :; do
   cols=\${COLUMNS:-$(tput cols 2>/dev/null || echo 100)}
@@ -214,6 +215,8 @@ while :; do
         line(sprintf("%7s %-8s %5s %6s %11s %s", "PID", "USER", "CPU%", "MEM", "TIME", "COMMAND"))
         for (i = 1; i <= n; i++) line(rows[i])
       }'
+  elif ! running; then
+    printf '\\033[H\\033[2m%s\\033[0m\\033[K\\n' "— container isn't running; its processes show when it starts —"
   else
     printf '\\033[H'
     docker top "$name" 2>&1 | cut -c1-"$cols" | while IFS= read -r l; do printf '%s\\033[K\\n' "$l"; done

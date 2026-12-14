@@ -26,6 +26,7 @@ case "$1" in
     [ -n "$FAKE_LOG_LINES" ] && cat "$FAKE_LOG_LINES"
     echo "LOGS $*"; [ "$st" = running ] && [ -z "$FAKE_LOGS_FAIL" ] && sleep 30 ;;
   top)
+    [ "$st" = running ] || { echo "Error response from daemon: container 0123abcd is not running" >&2; exit 1; }
     if [ "$3" = -eo ]; then
       [ -n "$FAKE_TOP_PLAIN" ] && { echo "unsupported option" >&2; exit 1; }
       printf '%-20s%-20s%-20s%-20s%-20s%s\n' PID USER %CPU RSS ELAPSED COMMAND \
@@ -225,6 +226,22 @@ test("processes: falls back to plain docker top when ps options aren't supported
   clearInterval(touch);
   stop(run);
   assert.match(run.out, /PID CMD/);
+});
+
+test("processes: a stopped container says so instead of docker's error, and shows them once it starts", async () => {
+  const s = setup("stopped");
+  writeFileSync(s.hb, "");
+  const touch = fresh(s.hb);
+  const run = start("top", s, "shop-api-1", { COLUMNS: "60", CORRAL_TOP_S: "0.2" });
+  await sleep(500);
+  const stopped = run.out;
+  writeFileSync(s.stateFile, "running");
+  await sleep(600);
+  clearInterval(touch);
+  stop(run);
+  assert.match(stopped, /container isn't running/);
+  assert.doesNotMatch(run.out, /Error response from daemon/);
+  assert.match(run.out, /2 processes/);
 });
 
 test("processes redraws in place instead of clearing the screen", async () => {
