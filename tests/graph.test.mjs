@@ -472,3 +472,24 @@ test("boxes are as wide as the longest name needs, within limits", async () => {
   const huge = await open({ ["x".repeat(80)]: dep("api"), api: {} });
   assert.equal(huge.view.placed.at.api.w, 280);
 });
+
+test("the window is as big as the graph, up to a share of Herdr's window", async () => {
+  const { graphSize } = await loadModule("graph.js");
+  const big = graphSize(REFERENCE);
+  assert.ok(big.width > 760 && big.width < 1500 && big.height > 420 && big.height < 900, JSON.stringify(big));
+  assert.deepEqual(graphSize(REFERENCE, { width: 1000, height: 500 }), { width: 920, height: 450 });
+  assert.deepEqual(graphSize({ services: { a: {} } }), { width: 420, height: 200 });
+});
+
+test("a hub's links show as strands until it is hovered; unlinked services are one-line chips", async () => {
+  const t = await open({ ...hubServices(), lone: {} });
+  t.render();
+  assert.equal(t.view.strands().length, 6);
+  assert.ok(t.view.strands().every((e) => e.to === "db" && e.faint));
+  t.hover("gh-db");
+  assert.deepEqual(t.view.strands(), [], "drawn lit instead");
+  t.hover("gh-db", false);
+  t.hover("gt-c-db");
+  assert.equal(t.view.strands().length, 5, "one lit by its tag");
+  assert.ok(t.view.placed.at.lone.h < t.view.placed.at.web.h);
+});

@@ -153,19 +153,40 @@ const HUB_MIN_W = 150;
 const COL_GAP = 76;
 const ROW_GAP = 10;
 const PAD = 18;
-const LOOSE_GAP = 10;
+const LOOSE_GAP = 8;
+const LOOSE_H = 28; // unlinked services: one line, out of the way
 // Hub colors, in hub order; they repeat past the list (the tooltip names the hub).
 const HUB_COLORS = ["working", "done", "blocked", "idle", "unknown"];
 
-// The window: sized by how many containers the project has (its services
-// aren't known until the window has read the compose files).
-export function graphSpec(project, info, count = 0) {
-  const [width, height] = count <= 6 ? [760, 420] : count <= 16 ? [0.7, 0.6] : [0.86, 0.8];
-  return { mod: "container-corral", kind: "window", key: `corral-graph:${project}`, width, height, props: { graph: { project, info } } };
+// The window, as big as its graph (`size`, from graphSize), or a usual size
+// when compose couldn't be read (the window then says so).
+export function graphSpec(project, info, size = null) {
+  return { mod: "container-corral", kind: "window", key: `corral-graph:${project}`, width: size?.width ?? 760, height: size?.height ?? 420, props: { graph: { project, info } } };
 }
 
-export function openGraph(project, info, count = 0) {
-  return openOverlay(graphSpec(project, info, count));
+const HEADER_H = 38;
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+// How big a window shows this config's whole graph: its canvas plus the
+// header, at most a share of Herdr's window (`viewport`; unknown: 1500×900).
+export function graphSize(config, viewport = null) {
+  const p = place(layoutGraph(composeGraph(config)));
+  const maxW = viewport ? Math.floor(viewport.width * 0.92) : 1500;
+  const maxH = viewport ? Math.floor(viewport.height * 0.9) : 900;
+  return { width: clamp(Math.ceil(p.width) + 2, 420, maxW), height: clamp(HEADER_H + Math.ceil(p.height) + 2, 200, maxH) };
+}
+
+// Reads the compose files first: a window can't change size once open, and
+// the graph isn't known until then.
+export async function openGraph(project, info, viewport = null) {
+  let size = null;
+  try {
+    const r = await composeConfig(project, info);
+    if (r.config) size = graphSize(r.config, viewport);
+  } catch {
+    // The window opens at the usual size and reports the trouble itself.
+  }
+  return openOverlay(graphSpec(project, info, size));
 }
 
 // Where everything is drawn, in pixels, from a layout's columns and rows.
@@ -193,7 +214,7 @@ function place(layout) {
     at[h.name] = { x: hubX, y: top(layout.hubs.length) + r * (BOX_H + ROW_GAP), w: HUB_W, h: BOX_H };
   });
   const linked = layout.columns.length + layout.hubs.length > 0;
-  let width = linked ? (layout.hubs.length ? hubX + HUB_W : hubX - COL_GAP) + PAD : 0;
+  let width = linked ? (layout.hubs.length ? hubX + HUB_W : PAD + layout.columns.length * (BOX_W + COL_GAP) - COL_GAP) + PAD : 0;
   let height = linked ? PAD + bodyH + PAD : PAD;
   let looseY = null;
   if (layout.loose.length) {
@@ -201,11 +222,11 @@ function place(layout) {
     looseY = height + (linked ? 6 : 0);
     const y0 = looseY + 22;
     layout.loose.forEach((name, i) => {
-      at[name] = { x: PAD + (i % per) * (BOX_W + LOOSE_GAP), y: y0 + Math.floor(i / per) * (BOX_H + ROW_GAP), w: BOX_W, h: BOX_H };
+      at[name] = { x: PAD + (i % per) * (BOX_W + LOOSE_GAP), y: y0 + Math.floor(i / per) * (LOOSE_H + LOOSE_GAP), w: BOX_W, h: LOOSE_H };
     });
     const lines = Math.ceil(layout.loose.length / per);
     width = Math.max(width, PAD * 2 + Math.min(per, layout.loose.length) * (BOX_W + LOOSE_GAP) - LOOSE_GAP);
-    height = y0 + lines * (BOX_H + ROW_GAP) - ROW_GAP + PAD;
+    height = y0 + lines * (LOOSE_H + LOOSE_GAP) - LOOSE_GAP + PAD;
   }
   return { at, width, height, looseY };
 }
@@ -321,6 +342,15 @@ export class Graph extends View {
     return out;
   }
 
+  // A hub's links while nothing of it is hovered: thin strands in its color,
+  // so the picture shows everything that's wired without the lines taking over.
+  strands() {
+    const l = this.layout;
+    if (!l) return [];
+    const drawn = new Set(this.drawnEdges().map((e) => `${e.from}\n${e.to}`));
+    return l.edges.filter((e) => e.hub && !drawn.has(`${e.from}\n${e.to}`)).map((e) => ({ from: e.from, to: e.to, kind: e.kind, faint: true }));
+  }
+
   // Whether a service is part of what's hovered (itself, or a neighbour).
   litBox(name) {
     const h = this.hover;
@@ -394,7 +424,7 @@ export class Graph extends View {
     const lit = this.litBox(name);
     const hovered = this.hover?.box === name;
     return h_flex().id(`gn-${name}`).absolute().left(p.x).top(p.y).w(p.w).h(p.h).px(8).gap(6).items_center()
-      .rounded(6).bg(t.chrome).border_1().border_color(hovered ? t.foreground : t.border)
+      .rounded(6).bg(t.surface ?? t.chrome).border_1().border_color(hovered ? t.foreground : t.border)
       .when(!lit, (el) => el.opacity(0.3))
       .when(Boolean(s.one), (el) => el.cursor_pointer())
       .tooltip(this.tip(name, s.line))
@@ -405,8 +435,8 @@ export class Graph extends View {
         if (s.one) cx.spawn(async () => { await openDashboard(s.one.name); });
       })
       .child(div().flex_none().w(7).h(7).rounded(4).bg(s.color).when(this.stale, (el) => el.opacity(0.4)))
-      .child(v_flex().flex_1().min_w(0)
-        .child(h_flex().gap(4).items_center()
+      .child((p.h < BOX_H ? h_flex().gap(6).items_center() : v_flex()).flex_1().min_w(0)
+        .child(h_flex().gap(4).items_center().min_w(0)
           .child(div().min_w(0).truncate().text_size(12).child(name))
           .when(Boolean(s.count), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.muted).child(s.count))))
         .when(Boolean(s.ports), (el) => el.child(div().truncate().text_size(10).text_color(t.dim).child(s.ports))))
@@ -432,8 +462,9 @@ export class Graph extends View {
       .child(div().flex_none().w(7).h(7).rounded(4).bg(s.color).when(this.stale, (el) => el.opacity(0.4)))
       .child(v_flex().flex_1().min_w(0)
         .child(div().truncate().text_size(12).text_color(color).child(h.name))
-        .child(div().truncate().text_size(10).text_color(t.dim).child(`used by ${h.count}`)))
-      .when(this.layout.tags[h.name].length > 0, (el) => el.child(this.tags(t, h.name)));
+        .child(div().truncate().text_size(10).text_color(t.dim).child("used by")))
+      .when(this.layout.tags[h.name].length > 0, (el) => el.child(this.tags(t, h.name)))
+      .child(div().flex_none().text_size(20).font_semibold().text_color(color).child(String(h.count)));
   }
 
   // One edge: a curve between the facing sides of two boxes, with an
@@ -445,8 +476,12 @@ export class Graph extends View {
     const a = this.placed.at[e.from];
     const b = this.placed.at[e.to];
     if (!a || !b) return [];
-    const color = e.lit ? (this.layout.hubs.some((h) => h.name === e.to) ? this.hubColor(t, e.to) : t.foreground)
-      : this.hover ? tint(t.muted, 0.25) : t.muted;
+    // A strand from the column beside the hubs is clear of every box; one
+    // from further left passes behind boxes, so it is fainter.
+    const near = b.x - (a.x + a.w) < COL_GAP * 2;
+    const color = e.faint ? tint(this.hubColor(t, e.to), this.hover ? 0.07 : near ? 0.36 : 0.16)
+      : e.lit ? (this.layout.hubs.some((h) => h.name === e.to) ? this.hubColor(t, e.to) : t.foreground)
+        : tint(t.foreground, this.hover ? 0.12 : 0.5);
     const y1 = a.y + a.h / 2;
     const y2 = b.y + b.h / 2;
     let x1, x2, c1, c2, dir;
@@ -463,12 +498,12 @@ export class Graph extends View {
       c1 = x1 + 36; c2 = x2 + 36;
     }
     const tipX = x2 - dir * 1;
-    let line = PathBuilder.stroke(e.lit ? 1.6 : 1.1).move_to(x1, y1).cubic_bezier_to(tipX - dir * 5, y2, c1, y1, c2, y2);
+    let line = PathBuilder.stroke(e.faint ? 1 : e.lit ? 1.6 : 1.25).move_to(x1, y1).cubic_bezier_to(tipX - dir * 5, y2, c1, y1, c2, y2);
     if (e.kind === "mentions") line = line.dash_array([4, 3]);
     const head = PathBuilder.fill().add_polygon([[tipX, y2], [tipX - dir * 7, y2 - 3.5], [tipX - dir * 7, y2 + 3.5]], true);
     // paint_path is the app window's (globalThis.window), not the Context's.
     const paint = (path) => globalThis.window.paint_path(path, color);
-    return [paint(line.build()), paint(head.build())];
+    return e.faint ? [paint(line.build())] : [paint(line.build()), paint(head.build())];
   }
 
   control(t, id, label, tip, onClick) {
@@ -505,6 +540,7 @@ export class Graph extends View {
     else {
       const p = this.placed;
       const canvas = div().relative().flex_none().w(p.width).h(p.height)
+        .children(this.strands().flatMap((e) => this.edge(t, e)))
         .children(this.drawnEdges().flatMap((e) => this.edge(t, e)))
         .when(p.looseY != null && l.columns.length + l.hubs.length > 0, (el) => el.child(div().absolute().left(PAD).top(p.looseY)
           .text_size(10.5).text_color(t.dim).child("not linked")))

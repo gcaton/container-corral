@@ -883,7 +883,7 @@ export default class Containers extends View {
         break;
       case "s": if (c?.state === "running") this.openShell(c); break;
       case "i": if (c) this.openInspect(c); break;
-      case "g": this.openGraph(c ? c.project : g?.name); break;
+      case "g": this.openGraph(c ? c.project : g?.name, cx); break;
       case "y": if (c) this.copy(c, m.shift, cx); break;
       case "x":
         if (!c || this.busy[c.id]) break;
@@ -1038,9 +1038,17 @@ export default class Containers extends View {
     return info && this.composeLocal[composeKey(project, info)] ? info : null;
   }
 
-  openGraph(project) {
+  // Compose is read before the window opens (it's sized to the graph), so a
+  // second click meanwhile is ignored.
+  openGraph(project, cx) {
     const info = this.graphInfo(project);
-    if (info) openGraph(project, info, this.containers.filter((c) => c.project === project).length);
+    if (!info || this.graphOpening) return;
+    this.graphOpening = true;
+    let viewport = null;
+    try { viewport = globalThis.window?.viewport_size?.() ?? null; } catch { /* the usual limits */ }
+    cx.spawn(async () => {
+      try { await openGraph(project, info, viewport); } finally { this.graphOpening = false; }
+    });
   }
 
   groupActions(t, g, up, info) {
@@ -1063,7 +1071,7 @@ export default class Containers extends View {
         (cx) => { if (this.confirmed(rmKey, cx)) this.actProject(g.name, "rm", cx); }, armed ? t.blocked : null)))
       .child(this.button(t, `glogs-${g.name}`, "logs", "Follow project logs in a new tab", () => this.openProjectLogs(g.name)))
       .when(Boolean(this.graphInfo(g.name)), (el) => el.child(this.button(t, `ggraph-${g.name}`, "graph", "Connectivity graph (g)",
-        () => this.openGraph(g.name))))
+        (cx) => this.openGraph(g.name, cx))))
       .when(Boolean(info), (el) => el.child(this.button(t, `gmore-${g.name}`, "⋯",
         open ? "Hide compose actions" : "Compose actions: up, pull, down, folder",
         (cx) => { this.moreOpen = open ? null : g.name; cx.notify(); }, open ? t.foreground : null)));

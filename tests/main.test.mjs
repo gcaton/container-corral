@@ -802,8 +802,14 @@ test("the graph button opens the graph window and doesn't fold the group", async
   const t = await shopHere();
   t.view.hoveredGroup = "shop";
   t.render();
+  state.exec = (_c, args) => (args.includes("config")
+    ? { code: 0, stdout: JSON.stringify({ services: { web: { depends_on: ["api"] }, api: {} } }), stderr: "" }
+    : { code: 0, stdout: "", stderr: "" });
   t.click("ggraph-shop");
+  t.click("ggraph-shop"); // a second click while compose is read opens nothing more
+  await t.settle();
   assert.equal(state.overlays.length, 1);
+  assert.deepEqual([state.overlays[0].width, state.overlays[0].height], [450, 200], "sized to its two boxes, not below the least");
   const spec = state.overlays[0];
   assert.equal(spec.mod, "container-corral");
   assert.equal(spec.kind, "window");
@@ -818,8 +824,11 @@ test("g opens the graph for the selected header, or the selected container's pro
   const t = await shopHere();
   t.view.selected = t.view.entries().find((e) => e.group?.name === "shop").key;
   t.key("g");
+  await t.settle();
   t.view.selected = "w";
   t.key("g");
+  await t.settle();
+  assert.deepEqual([state.overlays[0].width, state.overlays[0].height], [760, 420], "compose said nothing: the usual size");
   assert.deepEqual(state.overlays.map((o) => o.key), ["corral-graph:shop", "corral-graph:shop"]);
 });
 
