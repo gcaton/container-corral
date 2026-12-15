@@ -10,7 +10,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { appHome, exec, hc, notify, openOverlay, closeOverlay, theme, checking, props, run } from "herdr";
+import { appHome, exec, hc, notify, openOverlay, closeOverlay, theme, checking, props, run, shared, setShared } from "herdr";
 import { STATE_COLOR, tint, errText, portUrl, remoteHost, filesHere, composeBuilds, rebuildTab, rebuildTip } from "./common.js";
 
 export const TABS = ["logs", "errors", "shell", "top", "inspect", "changes", "compose"];
@@ -530,11 +530,40 @@ export function anchoredAt(frame, viewport, sizeIndex) {
   return { x: Math.round(Math.max(0, x)), y: Math.round(Math.max(0, y)) };
 }
 
-// Herdr puts a keyed window back where that key last was, over `at`. So a
-// resize that moves the window opens it under a fresh key (the generation is
-// module-level, shared by the copies, so tab switches find the window).
-const GENERATION = new Map();
-export const windowKey = (name) => (GENERATION.has(name) ? `corral:${name}#${GENERATION.get(name)}` : `corral:${name}`);
+// Herdr puts a keyed window back where that key last was dropped, over `at`,
+// and each container has its own key: left alone, every dashboard opens
+// somewhere else. So a window opens under a key that names its spot
+// (`corral:<name>@x,y`: Herdr has nothing remembered for it, or that very
+// spot), and the spot is where the last dashboard was seen: a shared value,
+// so it outlives a restart. No spot yet: the plain key, Herdr's choice.
+export const PLACE_KEY = "container-corral.dashboardAt";
+const STEP = 28; // aside from a dashboard that's open on the spot
+// The open windows, name → { key, at, seen }. Module-level (shared by the
+// copies), so tab switches find the window. A header says it's still there
+// on every heartbeat: a window can close without closeDashboard (its
+// terminal ends, the layout switches).
+const OPEN = new Map();
+const OPEN_MS = 7000;
+const isOpen = (name) => Date.now() - (OPEN.get(name)?.seen ?? 0) < OPEN_MS;
+export const windowKey = (name) => OPEN.get(name)?.key ?? `corral:${name}`;
+const spotOf = (p) => (Number.isFinite(p?.x) && Number.isFinite(p?.y) ? { x: Math.max(0, Math.round(p.x)), y: Math.max(0, Math.round(p.y)) } : null);
+
+// A header's heartbeat: the window is open, and (when known) where.
+export function seen(name, frame) {
+  const at = spotOf(frame);
+  const was = OPEN.get(name);
+  OPEN.set(name, { key: was?.key ?? `corral:${name}`, at: at ?? was?.at ?? null, seen: Date.now() });
+}
+
+// Where a newly opened dashboard goes: the last spot, stepped aside while
+// another open dashboard sits exactly there. Null when no spot is known.
+function spotFor(name) {
+  let spot = spotOf(shared(PLACE_KEY));
+  if (!spot) return null;
+  const taken = (s) => [...OPEN.keys()].some((n) => n !== name && isOpen(n) && OPEN.get(n).at?.x === s.x && OPEN.get(n).at?.y === s.y);
+  for (let i = 0; i < 8 && taken(spot); i++) spot = { x: spot.x + STEP, y: spot.y + STEP };
+  return spot;
+}
 
 export function dashboardSpec(name, tab, address, at) {
   return {
@@ -554,22 +583,30 @@ export function dashboardSpec(name, tab, address, at) {
 }
 
 // Opens (or switches) this container's window to a tab; its overlay id, or null.
-// With `at` and `replace` (the open window's id), the window moves there: it
-// opens under a fresh key (see windowKey) and the old one closes, at the last
-// moment, since the header that asked is in it.
+// Open already: the same key, so Herdr swaps it in place. Not open: at the
+// last dashboard's spot. With `at` and `replace` (the open window's id), the
+// window moves there: the old one closes, at the last moment, since the
+// header that asked is in it.
 export async function openDashboard(name, tab = "logs", at = null, replace = null) {
   await beat(name); // before the wrapper's first check
   const kind = termKind(tab);
   if (kind === "view") await setTab(name, tab);
   const address = await ensureTerminal(name, kind, TAB_LABEL[tab]);
   if (!address) return null;
-  if (!(at && replace)) return openOverlay(dashboardSpec(name, tab, address, at));
-  GENERATION.set(name, (GENERATION.get(name) ?? 0) + 1);
-  closeOverlay(replace);
-  return openOverlay(dashboardSpec(name, tab, address, at));
+  const moved = Boolean(at && replace);
+  const open = isOpen(name);
+  const spot = moved ? spotOf(at) : open ? null : spotFor(name);
+  if (spot) OPEN.set(name, { key: `corral:${name}@${spot.x},${spot.y}`, at: spot, seen: Date.now() });
+  else OPEN.set(name, { key: open ? windowKey(name) : `corral:${name}`, at: open ? OPEN.get(name).at : null, seen: Date.now() });
+  if (moved) {
+    setShared(PLACE_KEY, spot);
+    closeOverlay(replace);
+  }
+  return openOverlay(dashboardSpec(name, tab, address, spot));
 }
 
 export async function closeDashboard(name, overlayId) {
+  OPEN.delete(name);
   try {
     await exec("rm", ["-f", heartbeatPath(name)]);
   } catch {
@@ -820,8 +857,8 @@ export class Dashboard extends View {
     Object.assign(this, LAST.get(this.name));
     if (checking()) return;
     cx.timer.every(STATS_MS, (cx) => this.poll(cx));
-    cx.timer.every(BEAT_MS, () => { beat(this.name, { create: false }); });
-    beat(this.name, { create: false });
+    cx.timer.every(BEAT_MS, () => this.beat());
+    this.beat();
     this.refreshInspect(cx);
     this.poll(cx);
     cx.spawn(async (cx) => {
@@ -954,7 +991,20 @@ export class Dashboard extends View {
     });
   }
 
-  // Reopens this window (same key, same tab) at the next size, its top-right
+  // The heartbeat: the wrappers' file, that this window is open, and, when
+  // the window has moved since last told, where the next dashboard opens.
+  // Not on every pointer move: setShared re-renders every mod.
+  beat() {
+    beat(this.name, { create: false });
+    seen(this.name, this.frame);
+    const at = this.frame ? { x: Math.max(0, Math.round(this.frame.x)), y: Math.max(0, Math.round(this.frame.y)) } : null;
+    if (!at || (this.told && this.told.x === at.x && this.told.y === at.y)) return;
+    this.told = at;
+    const last = shared(PLACE_KEY);
+    if (last?.x !== at.x || last?.y !== at.y) setShared(PLACE_KEY, at);
+  }
+
+  // Reopens this window (same tab) at the next size, its top-right
   // corner (and ⤢) where it was.
   nextSize(cx) {
     size = (size + 1) % SIZES.length;

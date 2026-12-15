@@ -745,11 +745,64 @@ test("⤢ moves the window under a fresh key, closing the old, and tab switches 
   await t.settle();
   const spec = state.overlays.at(-1);
   assert.equal(state.overlays.length, before + 1);
-  assert.equal(spec.key, "corral:move-api-1#1", "a key with no remembered spot");
+  assert.equal(spec.key, `corral:move-api-1@${spec.at.x},${spec.at.y}`, "a key with no remembered spot");
+  assert.deepEqual(state.shared[PLACE], spec.at, "and the next dashboard opens there");
   assert.ok(spec.at.x < 1700 && spec.at.y === 180, "grows to the left, top kept");
   assert.ok(state.closed.includes("o9"), "the old window closes");
   t.click("dash-tab-shell");
   await t.settle();
-  assert.equal(state.overlays.at(-1).key, "corral:move-api-1#1", "a tab switch reopens the same window");
+  assert.equal(state.overlays.at(-1).key, spec.key, "a tab switch reopens the same window");
   assert.equal(state.overlays.at(-1).at, undefined, "where it is");
+});
+
+const PLACE = "container-corral.dashboardAt";
+
+test("a dashboard opens where the last one was, under a key that spot has no memory for", async () => {
+  reset();
+  fakeHc();
+  state.shared[PLACE] = { x: 400.4, y: 120 };
+  await openDashboard("spot-a-1");
+  const spec = state.overlays.at(-1);
+  assert.deepEqual(spec.at, { x: 400, y: 120 });
+  assert.equal(spec.key, "corral:spot-a-1@400,120");
+  await openDashboard("spot-a-1", "shell");
+  assert.equal(state.overlays.at(-1).key, spec.key, "open already: the same window, in its place");
+  assert.equal(state.overlays.at(-1).at, undefined);
+});
+
+test("a second dashboard steps aside from one that is open on the spot; a closed one frees it", async () => {
+  reset();
+  fakeHc();
+  state.shared[PLACE] = { x: 300, y: 100 };
+  await openDashboard("pile-a-1");
+  await openDashboard("pile-b-1");
+  assert.deepEqual(state.overlays.at(-1).at, { x: 328, y: 128 });
+  await closeDashboard("pile-a-1", "o1");
+  await openDashboard("pile-c-1");
+  assert.deepEqual(state.overlays.at(-1).at, { x: 300, y: 100 });
+  await closeDashboard("pile-b-1", "o2");
+  state.shared[PLACE] = { x: -250, y: 90 };
+  await openDashboard("pile-b-1");
+  assert.deepEqual(state.overlays.at(-1).at, { x: 0, y: 90 }, "reopened at the latest spot, kept on screen");
+});
+
+test("with no spot known yet, the window keeps its plain key and Herdr places it", async () => {
+  reset();
+  fakeHc();
+  await openDashboard("fresh-a-1");
+  assert.equal(state.overlays.at(-1).key, "corral:fresh-a-1");
+  assert.equal(state.overlays.at(-1).at, undefined);
+});
+
+test("the header reports where its window is, once per move", async () => {
+  const t = await makeDashboard({ dashboard: "where-api-1", tab: "logs", overlay: "o9" }, { live: true });
+  fakeDocker();
+  const { els } = t.render();
+  els.get("dash-header").move({ bounds: { x: 640.2, y: 210, width: 760, height: 172 } });
+  assert.equal(state.shared[PLACE], undefined, "not on every pointer move");
+  t.tick();
+  assert.deepEqual(state.shared[PLACE], { x: 640, y: 210 });
+  state.shared[PLACE] = { x: 1, y: 2 };
+  t.tick();
+  assert.deepEqual(state.shared[PLACE], { x: 1, y: 2 }, "an unmoved window doesn't take the spot back");
 });

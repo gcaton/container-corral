@@ -16,6 +16,7 @@ export const state = {
   overlays: [], // openOverlay() specs
   closed: [], // closeOverlay() ids
   checking: true,
+  shared: {}, // setShared() values
   props: {}, // what props() returns: Herdr's layout props for this copy
 };
 
@@ -33,6 +34,7 @@ export function reset() {
   state.overlays.length = 0;
   state.closed.length = 0;
   state.checking = true;
+  state.shared = {};
   state.props = {};
 }
 
@@ -56,6 +58,7 @@ function element() {
         case "tooltip": return (tip) => { own.tip = tip; return el; };
         case "on_click": return (h) => { own.click = h; return el; };
         case "on_hover": return (h) => { own.hover = h; return el; };
+        case "on_mouse_move": return (h) => { own.move = h; return el; };
         case "then": return undefined; // not a promise
         default: return () => el;
       }
@@ -110,6 +113,8 @@ export const openOverlay = (spec) => { state.overlays.push(spec); return `o${sta
 export const closeOverlay = (id) => { state.closed.push(id); return null; };
 export const appHome = () => "/app";
 export const props = () => state.props;
+export const shared = (key) => state.shared[key];
+export const setShared = (key, value) => { state.shared[key] = value; return null; };
 export const theme = () => new Proxy({}, { get: (_t, k) => String(k) });
 export const run = (name, args) => { state.runs.push({ name, args }); return null; };
 export const notify = (n) => { state.notes.push(n); return String(state.notes.length); };
