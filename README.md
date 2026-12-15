@@ -2,7 +2,7 @@
 
 A [Herdr](https://herdr.dev) side panel that lists your Docker containers live, grouped by compose project, with a dashboard for each container: live charts, why it stopped, and its logs, errors, shell, processes, inspect, changes and compose config in tabs.
 
-![The panel, and a container's dashboard](preview.png)
+![The connectivity graph, a container's dashboard and the panel](preview.png)
 
 - **Click a container for its dashboard**: a floating window with its state, health, uptime, image, ports and restart count, live CPU, memory and network charts, disk rates and PIDs, start/stop/restart/pause/unpause/rebuild/remove, the reason it stopped (exit code in words, out of memory) or what its failing health check printed, and tabs for **Logs**, **Errors** (only error and warning lines), **Shell**, **Processes**, **Inspect** (secrets masked), **Changes** (`docker diff`) and **Compose** (the service's config, secrets masked). Each tab runs in a real terminal under the header; tabs switch in place, and Shell keeps its own terminal so a session survives a look at the other tabs. Logs keeps following when the container stops, restarts or is recreated by compose; it waits and picks it up again. One window per container (open several), remembered where you drop it; **⤢** steps it through three sizes (usual, large, almost full); **✕** closes it and ends its terminals.
 - Coloured dot per state (running / restarting / paused / exited / dead, red when unhealthy), uptime, CPU and memory, and published ports. Click a port to open it, on the remote host when the docker context points at one.
