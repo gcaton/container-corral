@@ -27,9 +27,9 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
 
 **The graph** is a Herdr window (760×420 for a project of up to 6 containers, 0.7×0.6 of the app up to 16, 0.86×0.8 beyond) for one compose project. A header row: the project name (13px, semibold), "28 services, 44 links" in `muted`, then on the right a legend (a solid rule "depends on", a dashed one "mentioned in config", 11px `dim`), ↻ and ✕. Below, in a scroll area, a canvas:
 
-1. Services in columns, left to right, a service to the left of what it depends on. Each is a 168×44 box (6px corners, `border`): the state dot, the service name (12px), "×N" when it has several containers, its published host ports under the name (10px, `dim`) when running, and at its right edge one 8px dot per hub it uses, in the hub's colour (filled for depends on, a ring for mentioned).
+1. Services in columns, left to right, a service to the left of what it depends on. Each is a box 44px high and as wide as the longest name needs (all the same width, 168px at least, 280px at most; 6px corners, `border`): the round state dot, the service name (12px), "×N" when it has several containers, its published host ports under the name (10px, `dim`) when running, and at its right edge one 8px square per hub it uses, in the hub's colour (filled for depends on, an outline for mentioned). Squares, not dots: hub colours are also state colours.
 2. Lines: a 1.1px curve in `muted` from the right edge of a box to the left edge of the one it depends on, with a small filled arrowhead; dashed (4, 3) for "mentioned in config".
-3. Hubs (services six or more others link to) in their own column at the far right, most used first: a 150×44 box tinted in its colour (`working`, `done`, `blocked`, `idle`, `unknown`, in that order) with its name and "used by 14". No lines run to a hub until it is hovered.
+3. Hubs (services six or more others link to) in their own column at the far right, most used first: a box (150px wide at least) tinted in its colour (`working`, `done`, `blocked`, `idle`, `unknown`, in that order) with the state dot on the left as on every box, its name in its colour, "used by 14", and squares for the hubs it uses itself. No lines run to a hub until it is hovered.
 4. "not linked" (10.5px, `dim`) over a wrapped strip of the services with no links at all.
 
 ## How it behaves
@@ -168,6 +168,6 @@ Dot colours (theme status keys): running → `done`; restarting or paused → `w
 - An env var `DB_URL=postgres://app:pw@db/x` shows as `postgres://app:••••@db/x` in Inspect and Compose.
 - ✕ closes the window, and `hc ls` then lists no `corral-*` terminals.
 - Hovering a compose project's header shows `graph`; it opens a window with one box per service in the compose files, lines running left to right from a service to what it depends on, and a stopped project still draws.
-- In a project where 6 services depend on `db`, `db` sits apart on the right with no lines to it, each of the 6 carries its coloured dot, and hovering `db` draws the 6 lines.
+- In a project where 6 services depend on `db`, `db` sits apart on the right with no lines to it, each of the 6 carries its coloured square, and hovering `db` draws the 6 lines.
 - A service whose environment has `postgres://app:pw@db/x` and no `depends_on` gets a dashed line (or ring tag) to `db`, and neither `pw` nor the URL appears anywhere in the window.
 - `herdr-app check mods/container-corral` passes.

@@ -147,9 +147,9 @@ export function layoutGraph(graph, hubMin = HUB_MIN) {
 }
 
 const POLL_MS = 4000;
-const BOX_W = 168;
+const BOX_MIN = 168;
 const BOX_H = 44;
-const HUB_W = 150;
+const HUB_MIN_W = 150;
 const COL_GAP = 76;
 const ROW_GAP = 10;
 const PAD = 18;
@@ -169,7 +169,18 @@ export function openGraph(project, info, count = 0) {
 }
 
 // Where everything is drawn, in pixels, from a layout's columns and rows.
+// Text can't be measured here: 7px a character is a little over what 12px
+// text takes, so a name that fits by this count fits on screen.
+const CHAR_W = 7;
+const BOX_MAX = 280;
+const widthFor = (layout, names, min) => Math.min(BOX_MAX, Math.max(min, ...names.map((name) => {
+  const tags = layout.tags[name]?.length ?? 0;
+  return 18 + 7 + 6 + name.length * CHAR_W + (tags ? 6 + tags * 8 + (tags - 1) * 3 : 0);
+})));
+
 function place(layout) {
+  const BOX_W = widthFor(layout, [...layout.columns.flat(), ...layout.loose], BOX_MIN);
+  const HUB_W = widthFor(layout, layout.hubs.map((h) => h.name), HUB_MIN_W);
   const rows = Math.max(1, layout.hubs.length, ...layout.columns.map((c) => c.length));
   const bodyH = rows * BOX_H + (rows - 1) * ROW_GAP;
   const at = {};
@@ -331,7 +342,7 @@ export class Graph extends View {
   // "depends on", a ring for "mentions".
   tags(t, name) {
     return h_flex().flex_none().gap(3)
-      .children(this.layout.tags[name].map((tag) => div().id(`gt-${name}-${tag.hub}`).w(8).h(8).rounded(4)
+      .children(this.layout.tags[name].map((tag) => div().id(`gt-${name}-${tag.hub}`).w(8).h(8).rounded(1)
         .map((d) => (tag.kind === "depends" ? d.bg(this.hubColor(t, tag.hub)) : d.border_1().border_color(this.hubColor(t, tag.hub))))
         .tooltip(`${tag.kind === "depends" ? "depends on" : "mentions"} ${tag.hub}`)
         .on_hover((h, cx) => this.setHover("tag", [name, tag.hub], h, cx))));
@@ -418,12 +429,11 @@ export class Graph extends View {
         cx.stop_propagation();
         if (s.one) cx.spawn(async () => { await openDashboard(s.one.name); });
       })
-      .child(div().flex_none().w(8).h(8).rounded(4).bg(color))
+      .child(div().flex_none().w(7).h(7).rounded(4).bg(s.color).when(this.stale, (el) => el.opacity(0.4)))
       .child(v_flex().flex_1().min_w(0)
         .child(div().truncate().text_size(12).text_color(color).child(h.name))
         .child(div().truncate().text_size(10).text_color(t.dim).child(`used by ${h.count}`)))
-      .when(this.layout.tags[h.name].length > 0, (el) => el.child(this.tags(t, h.name)))
-      .child(div().flex_none().w(7).h(7).rounded(4).bg(s.color).when(this.stale, (el) => el.opacity(0.4)));
+      .when(this.layout.tags[h.name].length > 0, (el) => el.child(this.tags(t, h.name)));
   }
 
   // One edge: a curve between the facing sides of two boxes, with an

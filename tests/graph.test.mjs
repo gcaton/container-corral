@@ -448,3 +448,27 @@ test("main.js delegates to Graph when props().graph is set", () => {
   t.key("escape");
   assert.deepEqual(state.closed, ["o1"]);
 });
+
+test("hub tags are squares; the state dot is round and comes first on boxes and hubs alike", async () => {
+  const t = await open(hubServices());
+  const { els } = t.render();
+  assert.ok(els.get("gt-a-db").rounded <= 2);
+  for (const id of ["gn-a", "gh-db"]) {
+    const kids = els.get(id).kids;
+    assert.equal(kids[0].rounded, 4, id);
+    // nothing else round: a hub has no second dot
+    assert.equal(kids.filter((k) => k.rounded === 4).length, 1, id);
+  }
+});
+
+test("boxes are as wide as the longest name needs, within limits", async () => {
+  const short = await open({ web: dep("api"), api: {} });
+  assert.equal(short.view.placed.at.web.w, 168);
+  const long = await open({ ...hubServices(), "crm-integration-webhooks": dep("a") });
+  const at = long.view.placed.at;
+  assert.ok(at.web.w > 168 && at.web.w <= 280);
+  assert.equal(at.web.w, at["crm-integration-webhooks"].w);
+  assert.equal(at.a.x - at["crm-integration-webhooks"].x, at.web.w + 76);
+  const huge = await open({ ["x".repeat(80)]: dep("api"), api: {} });
+  assert.equal(huge.view.placed.at.api.w, 280);
+});

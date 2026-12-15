@@ -36,15 +36,23 @@ export function reset() {
   state.props = {};
 }
 
+const OWN = Symbol("own");
+
 function element() {
-  const own = {};
+  const own = { kids: [] }; // kids: child elements, in order
   const el = new Proxy(function () {}, {
     get(_t, key) {
       switch (key) {
+        case OWN: return own;
+        case "rounded": return (n) => { own.rounded = n; return el; };
         case "when": return (cond, f) => (cond ? f(el) : el);
         case "hover": return (f) => (f(el), el);
         case "id": return (id) => { state.els.set(id, own); return el; };
-        case "child": return (x) => { if (typeof x === "string") state.texts.push(x); return el; };
+        case "child": return (x) => {
+          if (typeof x === "string") state.texts.push(x);
+          else if (x?.[OWN]) own.kids.push(x[OWN]);
+          return el;
+        };
         case "tooltip": return (tip) => { own.tip = tip; return el; };
         case "on_click": return (h) => { own.click = h; return el; };
         case "on_hover": return (h) => { own.hover = h; return el; };
