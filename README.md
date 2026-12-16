@@ -55,7 +55,12 @@ Tested on Linux with herdr-app 0.1.21. The shell, inspect and compose tabs run `
 
 ### What it runs
 
-It runs `docker` commands (listing, stats, events, disk usage, and the actions you click), opens tabs running `docker logs`/`exec`/`inspect`/`compose`, and opens port URLs in your browser. A dashboard starts two terminals with Herdr's `hc`, one for its Shell tab and one for the others (named `corral-<hash>-<shell|view>-<script fingerprint>`, no Herdr tab of their own; after an update to the mod a window gets fresh ones and the old ones end) and keeps a heartbeat file in `~/.config/herdr-app/cache/container-corral/` while it's open; each terminal ends itself within about 20 s of the heartbeat stopping, so a window closed any way leaves nothing running. While a dashboard is open it runs `docker stats` for that container every 2 s; its last 60 samples are kept in memory until Herdr restarts. It reads the compose files named in your containers' labels to check they exist on this machine, and the dashboard's Compose tab shows a service's config through `docker compose config`, with secret-looking values masked. It makes no network requests of its own and sends nothing anywhere.
+- `docker` commands: listing, stats, events, disk usage and the actions you click.
+- New Herdr tabs running `docker logs`, `exec`, `inspect` and `compose`.
+- Two `hc` terminals per open dashboard, which end themselves about 20 s after the window closes.
+- A heartbeat file in `~/.config/herdr-app/cache/container-corral/` while a dashboard is open.
+- Reads of the compose files named in container labels; secret-looking values are masked when shown.
+- Port URLs in your browser when you click them. No network requests of its own.
 
 ## Developing
 
