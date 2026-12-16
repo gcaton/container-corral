@@ -1,25 +1,16 @@
 # Container Corral
 
-A [Herdr](https://herdr.dev) side panel that lists your Docker containers live, grouped by compose project, with a dashboard for each container: live charts, why it stopped, and its logs, errors, shell, processes, inspect, changes and compose config in tabs.
+A [Herdr](https://herdr.dev) side panel that lists your Docker containers live, grouped by compose project.
 
 ![The connectivity graph, a container's dashboard and the panel](preview.png)
 
-- **Click a container for its dashboard**: a floating window with its state, health, uptime, image, ports and restart count, live CPU, memory and network charts, disk rates and PIDs, start/stop/restart/pause/unpause/rebuild/remove, the reason it stopped (exit code in words, out of memory) or what its failing health check printed, and tabs for **Logs**, **Errors** (only error and warning lines), **Shell**, **Processes**, **Inspect** (secrets masked), **Changes** (`docker diff`) and **Compose** (the service's config, secrets masked). Each tab runs in a real terminal under the header; tabs switch in place, and Shell keeps its own terminal so a session survives a look at the other tabs. Logs keeps following when the container stops, restarts or is recreated by compose; it waits and picks it up again. One window per container (open several), remembered where you drop it; **⤢** steps it through three sizes (usual, large, almost full); **✕** closes it and ends its terminals.
-- Coloured dot per state (running / restarting / paused / exited / dead, red when unhealthy), uptime, CPU and memory, and published ports. Click a port to open it, on the remote host when the docker context points at one.
-- Exited containers show what their code usually means (137 killed / out of memory, 139 segfault, …).
-- Hover a row: **■/▶** stop/start, **↻** restart, **rm** (stopped containers; click twice) and **logs** (`docker logs -f` in a new Herdr tab). **⋯** opens the rest: **pause**, **rebuild** (**pull & recreate** for a service that uses an image; compose containers whose files are on this machine: `compose up -d --build --force-recreate --no-deps <service>` in a tab; click twice), **shell** (`docker exec -it`, bash if present), **inspect** and **copy** the name (shift-click: full ID). Hover a name for its image and short ID.
-- Hover a project header: stop/start/restart the whole project (stop and restart: click twice), remove its stopped containers, follow its logs. **⋯** opens `up`, `pull`, `down` (click twice) and `folder`, which run compose with the project's own files in a new tab, when those files are on this machine.
-- **graph** on a project header (or `g`) opens the project's connectivity graph: its services as boxes, drawn from the compose files, with a line from each service to the ones it `depends_on` (dashed where a service is only named in another's environment, as in a connection string). A service that six or more others use (a database, a log server) gets a coloured tag on each of its users and faint strands in place of a dozen lines; hover it to draw them. Boxes show the container's state and published ports, hovering one picks out its links, and clicking one opens its dashboard. It shows what the files declare, not live traffic, and is offered when the compose files are on this machine.
-- Header: a **⚠ N** count of containers that need attention (unhealthy, restarting, dead, exited with an error; 137 only when it was out of memory); click it to show only those. An **all / running / ⚠** switch with the count of each, the docker context name, manual refresh.
-- If docker misses a poll, the list stays with a note that it may be out of date; the error screen appears only when docker stays away.
-- Filter box for name, image or project.
-- Footer: disk used by images, volumes and build cache, **?** (the keys) and **prune** (`docker system prune -f`, click twice; volumes are kept).
-- Notifications when containers exit on their own (batched when a stack goes down), keep crashing (a second exit within 10 minutes; then muted for 15) or turn unhealthy (again after a restart, too). Containers started with `--rm` are included. Stops you ask for, here or with `docker stop` / `compose down` elsewhere, aren't reported.
-- Polls `docker ps -a` every 4 s. It pauses while the Herdr window is hidden, and stops completely while the panel itself is hidden. Uses the current docker context (`docker context use ...`); on a remote one, events and logs go by that host's clock, so it needn't match yours.
+- **Panel**: state, health, uptime, CPU, memory and clickable ports for every container, with a filter and an all / running / problems switch. Hover a container or project for stop, start, restart, logs, shell, rebuild and compose `up`/`pull`/`down`.
+- **Dashboard**: click a container for a floating window with live charts, why it stopped, actions, and tabs for its logs, errors, shell, processes, inspect, changes and compose config.
+- **Graph**: a compose project's services and how they depend on each other, drawn from its compose files.
+- **Notifications** when a container exits on its own, keeps crashing or turns unhealthy.
+- **Keyboard** driven when focused: press `?` in the panel for the keys.
 
-### Keys
-
-With the panel focused: `/` filter, `↓`/`j` and `↑`/`k` move, `enter` the dashboard, `l` logs in a tab, `s` shell, `i` inspect, `g` the project's graph, `y` copy name (`Y` the ID), `x` stop (press twice) or start, `r` restart (press twice), `←`/`→` fold and unfold the group, `?` the list of keys, `esc` clear. The arrows also stop on project headers, where `enter` folds and `l` follows the project's logs. In the filter, `enter` or `↓` jumps to the list and `esc` clears it. Removing stays on the mouse.
+It uses the current docker context, pauses while hidden, and makes no network requests of its own.
 
 ## Install
 
